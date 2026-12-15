@@ -11,7 +11,7 @@ export interface ToolRuleEntry {
 }
 
 export interface ToolRuleFile {
-  toolId: ToolId;
+  toolId: Exclude<ToolId, 'workspace'>;
   displayName: string;
   roots: string[];
   lockPatterns: string[];

@@ -72,6 +72,8 @@ nav button {padding:12px 14px;font-size:15px;color:var(--ink);margin-bottom:5px;
 #filters {border-top:1px solid var(--line);margin-top:18px;padding:20px 10px 10px;font-size:12px;color:var(--muted)}
 #filters .chips {flex-wrap:wrap;gap:4px;margin-bottom:12px}
 #filters button {width:auto;font-size:11px;padding:4px 6px}
+#filters .add-dir {font-size:13px;padding:8px 0;margin-top:4px}
+.add-dir,#scopes .local-project .icon {color:var(--accent)}
 #filters label {font-size:12px}
 #scopes {flex:1;overflow:auto;scrollbar-width:thin}
 #scopes button {gap:7px;padding:10px;font-weight:500;margin-bottom:3px}
@@ -88,9 +90,11 @@ header small {margin-top:1px}
 #canvas {overflow:auto;padding:26px clamp(20px,3vw,52px) 110px;scrollbar-gutter:stable}
 #content,#actions {max-width:1240px;margin:auto}
 #actions:not(:empty) {margin-bottom:22px}
+#actions>*+* {margin-top:12px}
 .card {border-radius:14px;background:var(--paper);border:1px solid var(--line);box-shadow:var(--shadow)}
 .settings {padding:13px 16px;flex-wrap:wrap;font-size:13px}
 .settings input.grow {min-width:136px}
+.settings .grow:not(input) {min-width:185px}
 .options label,.options select {font-size:12px}
 .options input {appearance:none;width:30px;border:0;padding:2px;border-radius:10px;background:var(--muted)}
 .options input:checked {background:#2563eb}
@@ -102,12 +106,20 @@ header small {margin-top:1px}
 .chips .count {background:transparent;padding:0 2px;color:inherit}
 .chips .active {background:var(--tint);color:var(--accent)}
 .tabs label {padding-right:8px}
+.filter-bar {flex-wrap:wrap;gap:8px;margin:-5px 0 16px}
+.filter-bar label {margin-left:auto;padding:6px 10px}
+.filter-bar select {padding:7px 10px}
+.filter-bar .plain {color:var(--accent)}
+.directory-list {min-height:64px;max-height:35vh}
+.directory-list:empty {display:none}
+.directory-list small {overflow-wrap:anywhere}
 .row {margin-bottom:10px;padding:17px 20px;gap:16px;transition:border-color .18s,box-shadow .18s}
 .row:has(input) {cursor:pointer}
 .row:has(input):hover {border-color:#2563eb40;box-shadow:0 4px 14px #2563eb0a}
 .row:has(input:checked) {border-color:#2563eb80;background:color-mix(in srgb,var(--tint) 48%,var(--paper))}
 .row strong {font-size:15px}
 .row .meta {margin-top:6px;gap:8px;font-size:12px}
+.meta time {white-space:nowrap}
 .row .size {min-width:56px;text-align:right}
 .row button {color:var(--accent)}
 .row .primary {color:white}
@@ -122,6 +134,7 @@ header small {margin-top:1px}
 .antigravity {color:#0284c7}
 .codex {color:#059669}
 .workbuddy {color:#8551dc}
+.workspace {color:var(--orange)}
 [data-theme=dark] .antigravity {color:#62ceff}
 [data-theme=dark] .codex {color:#5ee8b6}
 [data-theme=dark] .workbuddy {color:#c2a5ff}
@@ -221,6 +234,9 @@ textarea {resize:vertical;min-height:76px}
   .row,.hero>.line,.shortcuts,.options {flex-wrap:wrap}
   .row>.grow {min-width:calc(100% - 100px)}
   .row .size {margin-right:auto;text-align:left}
+  .meta time {display:none}
+  .filter-bar select {flex:1 1 auto;max-width:100%;font-size:12px}
+  .filter-bar label {padding-right:2px}
   .chips {flex-wrap:wrap;gap:2px}
   .chips button {padding:6px;font-size:12px}
   .hero {padding:18px}

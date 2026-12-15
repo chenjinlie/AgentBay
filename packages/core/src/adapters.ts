@@ -1,11 +1,12 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { lstat, open, readdir, readFile } from 'node:fs/promises';
+import { lstat, open, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { detectStaleArchives } from './staleness.js';
 import type { AgentBayLedger } from './ledger.js';
 import { classifyRelativePath, loadToolRules, type ToolRuleFile } from './rules.js';
-import { isRedirectStub, rejectSymlinkOrJunction } from './security.js';
+import { assertSafeArchiveTargetDir } from './manifest.js';
+import { assertPathWithinAllowedRoots, isRedirectStub, rejectSymlinkOrJunction } from './security.js';
 import type { ScanItem, SessionRecord, ToolAdapter, ToolId } from './types.js';
 
 type LockCheck = (item: ScanItem) => Promise<boolean>;
@@ -31,6 +32,7 @@ export class ScanRegistry {
 }
 
 interface ScanOptions {
+  allowedArchiveRoots?: string[];
   rulesDir?: string;
   homeDir?: string;
   ledger?: AgentBayLedger;
@@ -207,103 +209,256 @@ async function readLocks(tool: ToolId, root: string) {
   };
 }
 
-// Only inspect a bounded metadata header. No transcript body is retained.
-async function metadata(file: string): Promise<Record<string, unknown>> {
-  if (!/\.jsonl?$/i.test(file)) return {};
+// Only inspect bounded headers. Never retain a transcript body in the snapshot.
+async function readHeader(file: string, limit: number): Promise<string> {
   const handle = await open(file, 'r').catch(() => undefined);
-  if (!handle) return {};
+  if (!handle) return '';
   try {
-    const buffer = Buffer.alloc(64 * 1024);
+    const buffer = Buffer.alloc(limit);
     const { bytesRead } = await handle.read(buffer);
-    const text = buffer.toString('utf8', 0, bytesRead).replace(/^\uFEFF/, '');
-    const value = JSON.parse(/\.jsonl$/i.test(file) ? text.split('\n', 1)[0] : text);
-    return { ...value, ...value?.payload };
+    return buffer.toString('utf8', 0, bytesRead).replace(/^\uFEFF/, '');
   } catch {
-    return {};
+    return '';
   } finally {
     await handle.close();
   }
 }
 
+function decodePbtxtString(raw: string): string {
+  const bytes: number[] = [];
+  const simple: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', a: '\x07', v: '\v' };
+  for (const [part, octal, hex, escaped] of raw.matchAll(/\\(?:([0-7]{1,3})|x([\da-fA-F]{1,2})|(.))|[^\\]+/gu)) {
+    if (octal) bytes.push(parseInt(octal, 8));
+    else if (hex) bytes.push(parseInt(hex, 16));
+    else for (const byte of Buffer.from(escaped ? simple[escaped] ?? escaped : part)) bytes.push(byte);
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function parseWorkspaceUri(uri: string): string | undefined {
+  const value = uri.trim();
+  if (!/^file:/i.test(value)) return /^\w+:\/\//.test(value) ? undefined : value || undefined;
+  try {
+    const url = new URL(value);
+    if (url.hostname && url.hostname !== 'localhost') return;
+    return decodeURIComponent(url.pathname).replace(/^\/(?=[a-z]:\/)/i, '');
+  } catch { return; }
+}
+
+function firstWorkspace(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  if (value.trimStart().startsWith('[')) {
+    try {
+      const uris: unknown[] = JSON.parse(value);
+      for (const uri of uris) {
+        const workspace = typeof uri === 'string' && parseWorkspaceUri(uri);
+        if (workspace) return workspace;
+      }
+      return;
+    } catch { return; }
+  }
+  return parseWorkspaceUri(value);
+}
+
 function workspaceNames(meta: Record<string, unknown>, rel: string): string[] {
   const paths = [meta.cwd, meta.workspace, meta.workspacePath, meta.projectPaths, meta.workspaces]
-    .flat().filter((v): v is string => typeof v === 'string' && !!v.trim());
-  const folder = rel.match(/(?:^|\/)workspace\/([^/]+)(?:\/|$)/i)?.[1];
-  const validFolder = folder && !/^(sessions|tmp|cache|logs|__workbuddy_cli_.*)$/i.test(folder) ? folder : undefined;
-  return paths.length ? paths : validFolder ? [validFolder] : [];
+    .flat().map(firstWorkspace).filter((v): v is string => !!v);
+  const folder = rel.match(/(?:^|\/)workspace\/([^/]+)\//i)?.[1];
+  return (paths.length ? paths : folder ? [folder] : []).filter(value =>
+    !/^(sessions|tmp|cache|logs|__workbuddy_cli_.*)$/i.test(path.win32.basename(value)) &&
+    !/(?:^|[\\/])workspace[\\/](?:sessions|tmp|cache|logs|__workbuddy_cli_[^\\/]*)(?:[\\/]|$)/i.test(value));
 }
 
 function sanitizeTitle(value: unknown): string {
-  return typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120) : '';
+  const title = typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120) : '';
+  return /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(title) ? '' : title;
+}
+
+function topic(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  const text = value.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i)?.[1] ?? value;
+  if (/^\s*(?:#\s*AGENTS\b|<environment_context>|<INSTRUCTIONS>)/i.test(text)) return;
+  const cleaned = sanitizeTitle(text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/^(?:用户(?:输入|请求)|User (?:input|request))\s*[:：]\s*/i, '')
+    .replace(/^(?:请|麻烦)?(?:帮我|给我)(?:一下)?\s*/, ''));
+  return Array.from(cleaned).slice(0, 36).join('').trim() || undefined;
+}
+
+function hasTaskText(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const task = value.match(/<task\b[^>]*>([\s\S]*?)(?:<\/task>|$)/i)?.[1] ?? value;
+  const text = task.replace(/^[ \t]*(?:The following is a <SYSTEM_MESSAGE>|Plan mode is\b).*$/gim, '');
+  return /[\p{L}\p{N}]/u.test(topic(text) ?? '');
+}
+
+function firstUserTopic(text: string, tool: 'codex' | 'antigravity'): string | undefined {
+  let hasTask = false;
+  let plannerTopic: string | undefined;
+  for (const line of text.split('\n')) {
+    try {
+      const row = JSON.parse(line);
+      const data = row.payload ?? row;
+      const isUser = tool === 'codex' ? data.role === 'user' || data.type === 'user_message'
+        : row.type === 'USER_INPUT' || data.type === 'USER_INPUT';
+      const isSystem = tool === 'antigravity' && (row.type === 'SYSTEM_MESSAGE' || data.type === 'SYSTEM_MESSAGE');
+      if (!isUser && !isSystem) {
+        if (tool === 'antigravity' && (row.type === 'PLANNER_RESPONSE' || data.type === 'PLANNER_RESPONSE')) {
+          plannerTopic ??= topic(data.thinking ?? row.thinking);
+        }
+        continue;
+      }
+      const content = data.content ?? data.message ?? data.text ?? data.user_input;
+      const parts = Array.isArray(content) ? content : [content];
+      for (const part of parts) {
+        const value = typeof part === 'string' ? part : part?.text;
+        if (isSystem) {
+          hasTask ||= hasTaskText(value);
+          continue;
+        }
+        const result = topic(value);
+        if (result) return result;
+      }
+    } catch { /* Skip malformed or truncated rows. */ }
+  }
+  return hasTask ? plannerTopic : undefined;
+}
+
+async function metadata(file: string, inferTopic: boolean, size: number): Promise<Record<string, unknown>> {
+  if (!/\.jsonl?$/i.test(file)) return {};
+  const headerLimit = 64 * 1024;
+  const text = await readHeader(file, headerLimit);
+  let value;
+  try {
+    value = JSON.parse(/\.jsonl$/i.test(file) ? text.split('\n', 1)[0] : text);
+  } catch { /* A damaged header need not invalidate later messages. */ }
+  let suggestedTopic = inferTopic ? firstUserTopic(text, 'codex') : undefined;
+  if (inferTopic && !suggestedTopic && size > headerLimit) {
+    // Developer instructions can span the header boundary before the first user message.
+    suggestedTopic = firstUserTopic(await readHeader(file, Math.min(size, 512 * 1024)), 'codex');
+  }
+  return { ...value, ...value?.payload, suggestedTopic };
+}
+
+async function antigravityTopic(root: string, rel: string, file: string, meta: Record<string, unknown>,
+  checked: Set<string>) {
+  const folder = rel.match(/^brain\/([^/]+)\//i)?.[1];
+  if (!folder) return;
+  if (!checked.has(folder)) {
+    checked.add(folder);
+    const transcript = path.join(root, 'brain', folder, '.system_generated', 'logs', 'transcript.jsonl');
+    try {
+      assertPathWithinAllowedRoots(transcript, [root]);
+      await rejectSymlinkOrJunction(transcript);
+      if ((await lstat(transcript)).isFile()) {
+        const result = firstUserTopic(await readHeader(transcript, 128 * 1024), 'antigravity');
+        if (result) return result;
+      }
+    } catch { /* The transcript is optional. */ }
+  }
+  if (!/^brain\/[^/]+\/[^/]+$/i.test(rel)) return;
+  if (/\.metadata\.json$/i.test(rel)) return topic(meta.summary);
+  if (/\.(?:md|markdown)$/i.test(rel)) return topic((await readHeader(file, 4096)).match(/^#+[ \t]+(.+)$/m)?.[1]);
 }
 
 interface ExternalSessionMeta {
   title?: string;
   cwd?: string;
+  suggestedTopic?: string;
+  updatedAt?: string;
 }
 
-async function loadExternalSessionMeta(toolId: ToolId, root: string): Promise<Map<string, ExternalSessionMeta>> {
-  const result = new Map<string, ExternalSessionMeta>();
-  try {
-    if (toolId === 'workbuddy') {
-      const dbPath = path.join(root, 'workbuddy.db');
-      const stat = await lstat(dbPath).catch(() => undefined);
-      if (!stat?.isFile()) return result;
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      try {
-        const rows = db.prepare('SELECT id, title, custom_title, cwd FROM sessions').all() as Array<{
-          id?: unknown; title?: unknown; custom_title?: unknown; cwd?: unknown;
-        }>;
-        for (const row of rows) {
-          if (typeof row.id !== 'string' || !row.id) continue;
-          const title = sanitizeTitle(row.custom_title) || sanitizeTitle(row.title);
-          const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : undefined;
-          if (title || cwd) result.set(row.id, { ...(title ? { title } : {}), ...(cwd ? { cwd } : {}) });
-        }
-      } finally {
-        db.close();
-      }
-    } else if (toolId === 'codex') {
-      const indexPath = path.join(root, 'session_index.jsonl');
-      const stat = await lstat(indexPath).catch(() => undefined);
-      if (!stat?.isFile() || stat.size > 8 * 1024 * 1024) return result;
-      const content = await readFile(indexPath, 'utf8');
-      for (const line of content.split('\n')) {
-        if (!line.trim()) continue;
+async function loadExternalSessionMeta(toolId: ToolId, root: string) {
+  const result = new Map<string, ExternalSessionMeta & { updatedAt: string }>();
+  function merge(id: unknown, values: ExternalSessionMeta, mtime: number) {
+    if (typeof id !== 'string' || !id.trim()) return;
+    const prev = result.get(id);
+    const title = values.title || prev?.title;
+    result.set(id, {
+      title, cwd: values.cwd || prev?.cwd,
+      suggestedTopic: title ? undefined : prev?.suggestedTopic || values.suggestedTopic,
+      updatedAt: values.updatedAt || prev?.updatedAt || new Date(mtime).toISOString(),
+    });
+  }
+  if (toolId === 'codex') {
+    const file = path.join(root, 'session_index.jsonl');
+    const stat = await lstat(file).catch(() => undefined);
+    if (!stat?.isFile()) return result;
+    const handle = await open(file, 'r').catch(() => undefined);
+    if (!handle) return result;
+    try {
+      for await (const line of handle.readLines()) {
         try {
-          const row = JSON.parse(line) as { id?: unknown; thread_name?: unknown };
-          if (typeof row.id !== 'string' || !row.id) continue;
-          const title = sanitizeTitle(row.thread_name);
-          if (title) result.set(row.id, { title });
-        } catch {
-          // Skip malformed index line.
-        }
+          const row = JSON.parse(line);
+          const updatedAt = Number.isFinite(Date.parse(row.updated_at)) ? new Date(row.updated_at).toISOString() : undefined;
+          merge(row.id, { title: sanitizeTitle(row.thread_name), updatedAt }, stat.mtimeMs);
+        } catch { /* Skip malformed index lines. */ }
       }
+    } catch { /* An index being rewritten should not block scanning. */ }
+    finally { await handle.close(); }
+    return result;
+  }
+
+  const dbPath = path.join(root, toolId === 'workbuddy' ? 'workbuddy.db' : 'conversation_summaries.db');
+  try {
+    const stat = await lstat(dbPath);
+    if (!stat.isFile()) throw new Error('Unsafe database');
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      const sidecar = await lstat(dbPath + suffix).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (sidecar && !sidecar.isFile()) throw new Error('Unsafe SQLite sidecar');
     }
-  } catch {
-    // Missing or locked metadata files never block scanning.
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      if (toolId === 'workbuddy') {
+        const rows = db.prepare('SELECT id, title, custom_title, cwd FROM sessions').iterate();
+        for (const row of rows) {
+          merge(row.id, { title: sanitizeTitle(row.custom_title) || sanitizeTitle(row.title),
+            cwd: firstWorkspace(row.cwd) }, stat.mtimeMs);
+        }
+      } else {
+        // Prefer user text over a summary preview. Older FTS indexes omit user_body.
+        try {
+          let fts;
+          try {
+            fts = db.prepare('SELECT conversation_id, title, workspace, project, user_body FROM conversations_fts');
+          } catch {
+            fts = db.prepare('SELECT conversation_id, title, workspace, project FROM conversations_fts');
+          }
+          for (const row of fts.iterate()) {
+            merge(row.conversation_id, {
+              title: sanitizeTitle(row.title), suggestedTopic: topic(row.user_body),
+              cwd: firstWorkspace(row.workspace) || firstWorkspace(row.project),
+            }, stat.mtimeMs);
+          }
+        } catch { /* The summary index may still be available. */ }
+        try {
+          const rows = db.prepare('SELECT conversation_id, title, preview, workspace_uris FROM conversation_summaries');
+          for (const row of rows.iterate()) {
+            merge(row.conversation_id, {
+              title: sanitizeTitle(row.title), suggestedTopic: topic(row.preview), cwd: firstWorkspace(row.workspace_uris),
+            }, stat.mtimeMs);
+          }
+        } catch { /* Annotations remain usable without a summary index. */ }
+      }
+    } finally { db.close(); }
+  } catch { /* Missing or locked databases never block scanning. */ }
+
+  if (toolId === 'antigravity') {
+    const folder = path.join(root, 'annotations');
+    if (!(await lstat(folder).catch(() => undefined))?.isDirectory()) return result;
+    for (const name of await readdir(folder).catch(() => [])) {
+      if (!name.endsWith('.pbtxt')) continue;
+      const file = path.join(folder, name);
+      const stat = await lstat(file).catch(() => undefined);
+      if (!stat?.isFile() || stat.size > 64 * 1024) continue;
+      const annotation = await readHeader(file, 64 * 1024);
+      const field = annotation.match(/^[ \t]*title[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)')/m);
+      const raw = field?.[1] ?? field?.[2];
+      if (raw) merge(path.basename(name, '.pbtxt'), { title: sanitizeTitle(decodePbtxtString(raw)) }, stat.mtimeMs);
+    }
   }
   return result;
-}
-
-async function extractAntigravityTitle(file: string, rel: string): Promise<string> {
-  if (!/^brain\/[^/]+\/[^/]+\.(?:md|markdown)$/i.test(rel)) return '';
-  const handle = await open(file, 'r').catch(() => undefined);
-  if (!handle) return '';
-  try {
-    const buffer = Buffer.alloc(512);
-    const { bytesRead } = await handle.read(buffer);
-    const text = buffer.toString('utf8', 0, bytesRead).replace(/^\uFEFF/, '');
-    for (const line of text.split(/\r?\n/)) {
-      const match = line.match(/^\s*#+\s+(.+)$/);
-      if (match) return sanitizeTitle(match[1]);
-    }
-  } catch {
-    // Ignore unreadable artifact header.
-  } finally {
-    await handle.close();
-  }
-  return '';
 }
 
 function projectKey(workspace: string): string {
@@ -315,7 +470,7 @@ function projectKey(workspace: string): string {
 abstract class FileAdapter implements ToolAdapter {
   abstract readonly toolId: ToolId;
   readonly capabilities = {
-    canNativeRename: false, canInferWorkspace: true, canParseBlobs: false, canDetectLocks: true,
+    canNativeRename: true, canInferWorkspace: true, canParseBlobs: false, canDetectLocks: true,
   };
   readonly projectNames = new Map<string, string>();
   private sessions?: SessionRecord[];
@@ -357,9 +512,15 @@ abstract class FileAdapter implements ToolAdapter {
     const items: ScanItem[] = [];
     const sessions = new Map<string, SessionRecord>();
     this.projectNames.clear();
+    const projectIdsFor = (names: string[]) => [...new Set(names.map(workspace => {
+      const id = projectKey(workspace);
+      this.projectNames.set(id, path.win32.basename(workspace) || id);
+      return id;
+    }))];
     for (const root of new Set(roots)) {
       try { await rejectSymlinkOrJunction(root); } catch { continue; }
       const extMeta = await loadExternalSessionMeta(this.toolId, root);
+      const checkedTranscripts = new Set<string>();
       const locks = await readLocks(this.toolId, root);
       const needsArchive = (file: string) => !this.options.ledger?.hasArchive(this.toolId, file);
       for await (const entry of walk(root, rules, needsArchive)) {
@@ -377,30 +538,26 @@ abstract class FileAdapter implements ToolAdapter {
           const modified = count ? mtime : (await lstat(file)).mtimeMs;
           return (await readLocks(this.toolId, root))(rel, modified, sessionId, category);
         };
-        const meta = !count && riskTier !== 'protected' && (sessionId || archiveFolders.test(rel))
-          ? await metadata(file) : {};
         const ext = sessionId ? extMeta.get(sessionId) : undefined;
-        const workspaces = workspaceNames(meta, rel);
-        if (ext?.cwd && !workspaces.includes(ext.cwd)) workspaces.push(ext.cwd);
-        const projectIds = [...new Set(workspaces)].map(workspace => {
-          const id = projectKey(workspace);
-          this.projectNames.set(id, path.win32.basename(workspace) || id);
-          return id;
-        });
+        const inferTopic = this.toolId === 'codex' && !ext?.title && /^rollout-.*\.jsonl$/i.test(path.basename(file));
+        const meta = !count && riskTier !== 'protected' && (sessionId || archiveFolders.test(rel))
+          ? await metadata(file, inferTopic, size) : {};
+        const projectIds = projectIdsFor(workspaceNames(ext?.cwd ? { ...meta, cwd: ext.cwd } : meta, rel));
         if (sessionId) {
           const session: SessionRecord = sessions.get(sessionId) ?? {
             toolId: this.toolId, sessionId, nativeTitle: '', canonicalTitle: sessionId,
             isLocalAlias: false, projectIds: [], updatedAt: '', locked,
           };
           const explicitTitle = sanitizeTitle(meta.nativeTitle) || sanitizeTitle(meta.title) || sanitizeTitle(meta.sessionTitle);
-          const resolvedTitle = explicitTitle || ext?.title || (
-            !session.nativeTitle && this.toolId === 'antigravity' && !count
-              ? (await extractAntigravityTitle(file, rel)) || (rel.endsWith('.metadata.json') ? sanitizeTitle(meta.summary) : '')
-              : ''
-          );
-          if (resolvedTitle && (explicitTitle || !session.nativeTitle)) {
+          const resolvedTitle = ext?.title || explicitTitle;
+          if (resolvedTitle) {
             session.nativeTitle = resolvedTitle;
+            delete session.suggestedTopic;
             if (!session.isLocalAlias) session.canonicalTitle = resolvedTitle;
+          } else if (!session.nativeTitle && !session.suggestedTopic) {
+            session.suggestedTopic = ext?.suggestedTopic ?? (this.toolId === 'antigravity'
+              ? await antigravityTopic(root, rel, file, meta, checkedTranscripts)
+              : sanitizeTitle(meta.suggestedTopic) || undefined);
           }
           const alias = sanitizeTitle(meta.canonicalTitle);
           if (alias) {
@@ -420,6 +577,17 @@ abstract class FileAdapter implements ToolAdapter {
           riskTier, category, sessionId, locked, projectIds: [...new Set(projectIds)],
           unarchivedWarning: entry.warning ?? (archiveFolders.test(rel) && needsArchive(file)),
         }, check));
+      }
+      // Some tools retain an index entry without a separate transcript or artifact.
+      for (const [sessionId, ext] of extMeta) {
+        if (sessions.has(sessionId)) continue;
+        const updatedAt = ext.updatedAt;
+        sessions.set(sessionId, {
+          toolId: this.toolId, sessionId, nativeTitle: ext.title ?? '', canonicalTitle: ext.title || sessionId,
+          suggestedTopic: ext.suggestedTopic, updatedAt, isLocalAlias: false,
+          projectIds: projectIdsFor(workspaceNames({ cwd: ext.cwd }, '')),
+          locked: locks('sessions/', Date.parse(updatedAt), sessionId),
+        });
       }
     }
     this.sessions = [...sessions.values()];
@@ -446,17 +614,46 @@ export class WorkBuddyAdapter extends FileAdapter { readonly toolId = 'workbuddy
 
 const adapters = { antigravity: AntigravityAdapter, codex: CodexAdapter, workbuddy: WorkBuddyAdapter };
 
+const ignoredWorkspaceDirs = /^(node_modules|dist|build|__pycache__|target|vendor)$/i;
+
+async function* workspaceFiles(root: string, dir = root, depth = 0): AsyncGenerator<Entry> {
+  try { await rejectSymlinkOrJunction(dir); } catch { return; }
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
+    const file = assertPathWithinAllowedRoots(path.join(dir, entry.name), [root]);
+    if (entry.isDirectory()) {
+      if (depth < 6 && !ignoredWorkspaceDirs.test(entry.name)) yield* workspaceFiles(root, file, depth + 1);
+    } else if (entry.isFile()) {
+      const stat = await lstat(file).catch(() => undefined);
+      if (stat?.isFile() && !await isRedirectStub(file)) {
+        yield { file, size: stat.size, mtime: stat.mtimeMs };
+      }
+    }
+  }
+}
+
+function contains(parent: string, child: string) {
+  const rel = path.relative(parent, child);
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
 export async function scanAllTools(options: ScanOptions & { rootOverrides?: Partial<Record<ToolId, string>> } = {}) {
   const registry = new ScanRegistry();
   const allowedRoots = new Set<string>();
+  const toolRoots: Partial<Record<ToolId, string>> = {};
   const sessions: SessionRecord[] = [];
   const projects = new Map<string, {
-    projectId: string; name: string; workspacePath?: string; archiveTargetDir?: string; itemCount: number; sizeBytes: number; sessionCount: number;
+    projectId: string; name: string; workspacePath?: string; archiveTargetDir?: string; isScanDir?: boolean;
+    itemCount: number; sizeBytes: number; sessionCount: number;
   }>();
   const files = await loadToolRules(options.rulesDir ?? defaultRules, options.homeDir);
   for (const ruleFile of files) {
     const rootDir = options.rootOverrides?.[ruleFile.toolId];
-    for (const root of rootDir ? [rootDir] : ruleFile.roots) allowedRoots.add(path.resolve(root));
+    const roots = (rootDir ? [rootDir] : ruleFile.roots).map(root => path.resolve(root));
+    for (const root of roots) allowedRoots.add(root);
+    // Never guess which native store to update if a tool spans multiple roots.
+    if (roots.length === 1) toolRoots[ruleFile.toolId] = roots[0];
     const Adapter = adapters[ruleFile.toolId];
     const adapter = new Adapter({ ...options, registry, ruleFile, rootDir });
     await adapter.scan();
@@ -465,27 +662,51 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
       projects.set(projectId, { projectId, name, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
     }
   }
+  for (const { dirPath, name } of options.ledger?.listScanDirs() ?? []) {
+    let root: string;
+    try {
+      root = assertSafeArchiveTargetDir(dirPath, options.allowedArchiveRoots);
+      await rejectSymlinkOrJunction(root);
+      if ([...allowedRoots].some(other => contains(root, other) || contains(other, root))) continue;
+    } catch { continue; } // A registered folder may have been removed or replaced by a link.
+    allowedRoots.add(root);
+    const projectId = projectKey(root);
+    projects.set(projectId, { projectId, name, isScanDir: true, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
+    let count = 0;
+    for await (const { file, size, mtime } of workspaceFiles(root)) {
+      registry.register({
+        toolId: 'workspace', path: file, displayPath: path.relative(root, file).split(path.sep).join('/'),
+        riskTier: 'history', category: 'project_docs', projectId, projectIds: [projectId], locked: false,
+        sizeBytes: size, modifiedAt: new Date(mtime).toISOString(),
+        unarchivedWarning: !options.ledger?.hasArchive('workspace', file),
+      });
+      if (++count >= 5000) break;
+    }
+  }
   const items = registry.listAll();
   if (options.ledger) {
     const aliases = new Map(options.ledger.listSessionAliases().map(a => [a.toolId + ':' + a.sessionId, a]));
     for (const session of sessions) {
       const alias = aliases.get(session.toolId + ':' + session.sessionId);
       if (!alias) continue;
+      if (!alias.isLocalAlias && session.nativeTitle && session.nativeTitle !== alias.nativeTitle) continue;
       session.canonicalTitle = alias.canonicalTitle;
       session.isLocalAlias = alias.isLocalAlias;
-      session.nativeTitle = alias.nativeTitle || session.nativeTitle;
+      session.nativeTitle ||= alias.nativeTitle;
     }
     await detectStaleArchives(items, options.ledger);
   }
   const overrides = new Map<string, string>();
   for (const mapping of options.ledger?.listProjects() ?? []) {
     const { projectId, name, workspacePath, archiveTargetDir } = mapping;
+    let isScanDir = projects.get(projectId)?.isScanDir;
     if (workspacePath) {
       const inferred = projectKey(workspacePath);
+      isScanDir ||= projects.get(inferred)?.isScanDir;
       overrides.set(inferred, projectId);
       if (inferred !== projectId) projects.delete(inferred);
     }
-    projects.set(projectId, { projectId, name, workspacePath, archiveTargetDir, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
+    projects.set(projectId, { projectId, name, workspacePath, archiveTargetDir, isScanDir, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
   }
   if (overrides.size) {
     const remap = (ids: string[]) => [...new Set(ids.map(id => overrides.get(id) ?? id))];
@@ -521,6 +742,6 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   }
   return {
     overview, projects: [...projects.values()], unclaimed: items.filter(i => i.projectId === 'unclaimed'),
-    sessions, items, registry, allowedRoots: [...allowedRoots],
+    sessions, items, registry, toolRoots, allowedRoots: [...allowedRoots],
   };
 }

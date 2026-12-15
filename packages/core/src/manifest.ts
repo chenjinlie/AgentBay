@@ -58,7 +58,7 @@ export function readArchiveManifest(directory: string, allowFallback = false): A
   if (data.version !== 1 || typeof data.projectId !== 'string' || !data.projectId.trim() ||
       !Array.isArray(data.entries)) throw new Error('Invalid archive manifest');
   for (const entry of data.entries) {
-    if (entry.projectId !== data.projectId || !['antigravity', 'codex', 'workbuddy'].includes(entry.toolId) ||
+    if (entry.projectId !== data.projectId || !['antigravity', 'codex', 'workbuddy', 'workspace'].includes(entry.toolId) ||
         typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(entry.sha256) ||
         typeof entry.archivedAt !== 'string' || !Number.isFinite(Date.parse(entry.archivedAt)) ||
         (entry.sessionId !== undefined && typeof entry.sessionId !== 'string')) {

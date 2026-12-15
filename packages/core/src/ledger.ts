@@ -45,6 +45,11 @@ export class AgentBayLedger {
         updated_at TEXT NOT NULL,
         PRIMARY KEY (tool_id, session_id)
       );
+      CREATE TABLE IF NOT EXISTS scan_directories (
+        dir_path TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        added_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS projects (
         project_id TEXT PRIMARY KEY NOT NULL,
         name TEXT NOT NULL,
@@ -108,6 +113,24 @@ export class AgentBayLedger {
       ORDER BY archived_at DESC, id DESC LIMIT 1
     `).get(toolId, source);
     return row && String(row.sha256);
+  }
+
+  listScanDirs() {
+    return this.db.prepare('SELECT * FROM scan_directories ORDER BY added_at, dir_path').all().map(row => ({
+      dirPath: String(row.dir_path), name: String(row.name), addedAt: String(row.added_at),
+    }));
+  }
+
+  addScanDir(dirPath: string, name: string): void {
+    if (!path.isAbsolute(dirPath) || !name.trim()) throw new Error('Absolute directory and name required');
+    this.db.prepare(`
+      INSERT INTO scan_directories (dir_path, name, added_at) VALUES (?, ?, ?)
+      ON CONFLICT(dir_path) DO UPDATE SET name = excluded.name
+    `).run(path.resolve(dirPath), name.trim(), new Date().toISOString());
+  }
+
+  removeScanDir(dirPath: string): void {
+    this.db.prepare('DELETE FROM scan_directories WHERE dir_path = ?').run(path.resolve(dirPath));
   }
 
   upsertProject(mapping: ProjectMapping): void {

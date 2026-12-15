@@ -85,6 +85,30 @@
       "riskTier": "protected",
       "category": "identity",
       "description": "Installation identifier; never delete."
+    },
+    {
+      "pattern": "conversation_summaries.db*",
+      "riskTier": "protected",
+      "category": "database",
+      "description": "Core Antigravity conversation summary index; never delete."
+    },
+    {
+      "pattern": "annotations/**",
+      "riskTier": "protected",
+      "category": "state",
+      "description": "Antigravity conversation annotations; never delete."
+    },
+    {
+      "pattern": "agyhub_summaries_proto.pb",
+      "riskTier": "protected",
+      "category": "state",
+      "description": "Antigravity conversation summary cache; never delete."
+    },
+    {
+      "pattern": "chapter_titles/**",
+      "riskTier": "protected",
+      "category": "state",
+      "description": "Antigravity conversation chapter titles; never delete."
     }
   ]
 }

@@ -130,6 +130,12 @@
       "description": "Live Codex SQLite state database; strictly protected."
     },
     {
+      "pattern": "session_index.jsonl",
+      "riskTier": "protected",
+      "category": "state",
+      "description": "Codex thread title index; never archive or clean."
+    },
+    {
       "pattern": ".codex-global-state.json",
       "riskTier": "protected",
       "category": "state",

@@ -16,7 +16,9 @@
 
 AgentBay gives you one loopback-only Web dashboard and a stdio MCP interface. It classifies files with JSON rules, groups sessions by project, shows reclaimable space, archives selected artifacts with SHA-256 verification and a manifest, dry-runs cleanup before moving anything to the OS trash, and records operations in `~/.agentbay/agentbay.sqlite`.
 
-Generate a one-click Markdown handoff with decisions, next steps, and archive paths. Preview batch titles locally with `{MMDD}|{type}|{topic}`. Antigravity and Codex use native rename bridges when configured. Otherwise, AgentBay saves searchable local aliases, as it always does for WorkBuddy. Rescan to flag outdated archive copies.
+Generate a Markdown handoff with decisions, next steps, and archive paths. Preview batch titles locally with `{MMDD}|{type}|{topic}`. Offline suggestions use conversation metadata, user messages or document headings. The preview indicates which tools will receive native titles and which conversations will use local aliases.
+
+Add local project folders in the project view. Each scan visits up to six levels and 5,000 files per folder, skipping hidden files and common dependency and build directories. The initial view shows documents. Switch to all types for mixed selections. The archive dialog defaults to recycling verified originals. The API keeps originals unless you set `trashSourceAfterVerify: true`. Only newly copied, individually verified, unlocked files qualify. Groups, duplicates, conflicts and failed copies keep their originals.
 
 ### 3-tool capability matrix
 
@@ -48,7 +50,7 @@ The MCP server is stdio-only and exposes exactly these three tools:
 - **Random startup token:** each start generates a 256-bit token (`randomBytes(32)`, 64 hex chars), printed in the local login link. The token is exchanged for an `HttpOnly; SameSite=Strict` cookie and checked with a constant-time comparison. There is no default or shared token.
 - **No-CORS:** no cross-origin access is enabled and no `Access-Control-Allow-Origin` header is emitted. Host and Origin checks reject requests that are not from the local loopback origin.
 - **Trash never falls back to `rm`:** cleanup requires a Dry-Run first and moves paths to the OS recycle bin/trash via `trash`. If trashing fails, the batch stops, the ledger records the failure, and there is no fallback to `rm` or permanent deletion.
-- **No direct SQLite mutation:** AgentBay never writes Antigravity, Codex, or WorkBuddy state. Live tool databases such as `workbuddy.db*` and Codex's global state SQLite files are `protected`; AgentBay's own ledger is `~/.agentbay/agentbay.sqlite`.
+- **Native titles:** Scanning reads tool indexes. Applying a rename can update WorkBuddy’s sessions table, append to the Codex title index or use Antigravity’s language server or offline annotations and summary database. Native stores remain protected from archive and cleanup.
 - **Boundary checks:** paths are confined to allowed roots, symlinks/junctions are rejected, protected items are refused, locks/size/digests are rechecked at execution time, and archive copies are SHA-256 verified with a manifest under `<archive>/.agentbay/manifest.json`.
 
 ### Quickstart
@@ -99,7 +101,9 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 AgentBay 提供一个仅本机可访问的 Web 整理台和 stdio MCP 接口：按 JSON 规则给文件分级、按项目聚合会话、统计可回收空间；对选定产物执行带 SHA-256 校验和清单的归档；清理前先生成 Dry-Run，再只移入系统回收站；所有操作与归档索引都记入 `~/.agentbay/agentbay.sqlite`。
 
-一键生成包含结论、待办和归档路径的 Markdown 续聊包。用本地模板 `{MMDD}|{type}|{topic}` 预览批量改名。Antigravity 和 Codex 配置桥接后可原生改名，未配置时保存本地别名。WorkBuddy 始终使用本地别名。规范名和原名均可搜索，重扫会提示归档副本已过期。
+一键生成包含结论、待办和归档路径的 Markdown 续聊包。批量改名使用本地模板 `{MMDD}|{type}|{topic}`，可从会话元数据、用户消息或文档标题离线提取主题。预览会标明哪些名称将同步到原工具，哪些仅保存为本机别名。
+
+在「按项目看」添加本地目录。每个目录最多扫描 6 层、5,000 个文件，跳过隐藏项及常见依赖、构建目录。默认只展示文档，可切换到「全部类型」混选。归档弹窗默认勾选校验后回收原件，API 仅在显式传入 `trashSourceAfterVerify: true` 时启用。只有本次新复制、逐份校验通过且未锁定的单文件才会回收。目录组、去重、冲突跳过和复制失败的原件均保留。
 
 ### 三工具能力矩阵
 
@@ -131,7 +135,7 @@ MCP 服务仅使用 stdio，恰好暴露以下三个工具：
 - **随机启动令牌：** 每次启动生成 256 位令牌（`randomBytes(32)`，64 位十六进制），仅打印在本地登录链接中。令牌会换成 `HttpOnly; SameSite=Strict` Cookie，并使用常量时间比较；不存在默认或共享令牌。
 - **不启用 CORS（no-CORS）：** 不启用跨源访问，不输出 `Access-Control-Allow-Origin`；Host 与 Origin 校验会拒绝非本机回环来源的请求。
 - **只进回收站，绝不回退到 `rm`（trash never falls back to `rm`）：** 清理必须先生成 Dry-Run，再通过 `trash` 移入系统回收站。移入失败会中止整批操作并写入失败账本，绝不回退到 `rm` 或永久删除。
-- **不直接修改 SQLite：** AgentBay 不会写入 Antigravity、Codex 或 WorkBuddy 的状态。`workbuddy.db*`、Codex 全局状态 SQLite 等在用数据库均为 `protected`；AgentBay 只维护自己的账本 `~/.agentbay/agentbay.sqlite`。
+- **原生标题同步**　扫描时只读工具索引。确认改名后可更新 WorkBuddy 会话表、追加 Codex 标题索引，或通过 Antigravity 语言服务器、离线注解和摘要库同步标题。工具索引和数据库仍受归档与清理保护。
 - **边界校验：** 路径限制在允许根目录内，拒绝符号链接/junction，拒绝受保护项，执行时重新校验锁、大小与摘要；归档副本通过 SHA-256 校验，并在 `<archive>/.agentbay/manifest.json` 维护清单。
 
 ### 快速开始

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import {
-  AgentBayLedger, archiveItems, assertSafeArchiveTargetDir, scanAllTools,
+  AgentBayLedger, archiveItems, assertSafeArchiveTargetDir, scanAllTools, ScanRegistry,
   type ArchiveRequest, type LedgerEntry,
 } from '../dist/index.js';
 
@@ -122,4 +122,62 @@ test('source changes between hash and stream fail verification and only remove t
   assert.equal(ledger.countArchives(), 0);
   assert.equal(await readFile(source, 'utf8'), 'changed');
   await assert.rejects(readFile(path.join(targetDir, 'report.md')), { code: 'ENOENT' });
+});
+
+test('archive cleanup only trashes individually verified new copies, rechecking hashes and locks', async t => {
+  const { homeDir, targetDir, ledger, folder } = await fixture(t);
+  const registry = new ScanRegistry();
+  await mkdir(targetDir);
+  const names = ['new', 'duplicate', 'conflict', 'locked', 'busy', 'failed', 'changed', 'group'];
+  for (const name of names) {
+    const file = path.join(folder, name);
+    if (name === 'group') {
+      await mkdir(file);
+      await writeFile(path.join(file, 'child'), 'data');
+    } else {
+      await writeFile(file, 'data');
+    }
+    registry.register({
+      path: file, toolId: 'workspace', sizeBytes: 4, riskTier: name === 'failed' ? 'protected' : 'history',
+      category: 'project_docs', locked: name === 'locked', isDirectoryGroup: name === 'group', fileCount: 1,
+    }, async () => name === 'busy');
+  }
+  await writeFile(path.join(targetDir, 'duplicate'), 'data');
+  await writeFile(path.join(targetDir, 'conflict'), 'other');
+  const trashed: string[] = [];
+  const result = await archiveItems({
+    projectId: 'demo', targetDir, itemIds: registry.listAll().map(item => item.itemId),
+    writeRedirectStub: false, trashSourceAfterVerify: true, onConflict: 'skip',
+  }, registry, ledger, {
+    allowedRoots: [folder], allowedArchiveRoots: [homeDir],
+    trashFn: async paths => {
+      trashed.push(...paths);
+      await writeFile(path.join(folder, 'changed'), 'edit'); // Same size, different digest.
+    },
+  });
+  assert.equal(result.trashedSourceCount, 1);
+  assert.equal(result.skippedConflictCount, 1);
+  assert.equal(result.skippedDedupeCount, 1);
+  assert.equal(result.failedCount, 1);
+  assert.deepEqual(trashed, [path.join(folder, 'new')]);
+  assert.deepEqual(ledger.listLedgerEntries().filter(e => e.opType === 'trash_clean').map(e => e.status), ['completed']);
+});
+
+test('archive cleanup stops on trash failure and leaves originals and verified copies intact', async t => {
+  const { homeDir, source, targetDir, snapshot, ledger } = await fixture(t);
+  let attempts = 0;
+  const result = await archiveItems({
+    projectId: 'demo', targetDir, itemIds: snapshot.items.map(item => item.itemId),
+    trashSourceAfterVerify: true,
+  }, snapshot.registry, ledger, {
+    allowedRoots: snapshot.allowedRoots, allowedArchiveRoots: [homeDir],
+    trashFn: async () => { attempts++; throw new Error('Trash unavailable'); },
+  });
+  assert.equal(attempts, 1);
+  assert.equal(result.trashedSourceCount, 0);
+  assert.equal(result.trashFailedCount, 1);
+  assert.equal(result.archivedCount, 2);
+  assert.equal(await readFile(source, 'utf8'), 'first');
+  assert.equal(await readFile(path.join(targetDir, 'report.md'), 'utf8'), 'first');
+  assert.equal(ledger.getPendingOrFailedLedger()[0].opType, 'trash_clean');
 });

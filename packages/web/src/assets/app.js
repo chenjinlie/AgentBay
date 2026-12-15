@@ -1,13 +1,17 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
-const tools = { antigravity: 'Antigravity', codex: 'Codex', workbuddy: 'WorkBuddy' };
+const aiTools = { antigravity: 'Antigravity', codex: 'Codex', workbuddy: 'WorkBuddy' };
+const tools = { ...aiTools, workspace: '本地项目' };
 const search = $('search'), drawer = $('drawer'), modal = $('modal'), viewer = $('viewer');
 const modes = { projects: '按项目看', sessions: '按对话看', clean: '清理垃圾' };
 const sessionKey = s => s.toolId + ':' + s.sessionId;
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const sessionName = s => [s.canonicalTitle, s.nativeTitle].map(name => name?.trim())
+  .find(name => name && name !== s.sessionId && !uuid.test(name));
 const titleOf = s => {
-  if (s.canonicalTitle && s.canonicalTitle !== s.sessionId) return s.canonicalTitle;
-  if (s.nativeTitle) return s.nativeTitle;
+  const title = sessionName(s);
+  if (title) return title;
   const d = s.updatedAt ? new Date(s.updatedAt) : null;
   const tag = d && !isNaN(d) ? (d.getMonth() + 1) + '月' + d.getDate() + '日' : '历史';
   return '未命名对话（' + tag + '）';
@@ -28,7 +32,8 @@ const safe = i => i.riskTier === 'safe' && !backup(i) && !i.unarchivedWarning &&
 const available = i => !i.locked;
 const selected = new Set(), drafts = new Map();
 let data, projects, sessions, docs, garbage, scope = '', mode = 'projects';
-let tool = '', includeEmpty = false, filter = 0, page = 0, busy = false;
+let onlyWithDocs = false, page = 0, busy = false;
+let docType = 'doc', tool = '', statusFilter = '', order = 'size';
 let conflict = 'version', stub = true, selectionControls = [];
 
 function bytes(n) {
@@ -98,9 +103,9 @@ $('theme').onclick = () => {
   localStorage.setItem('theme', document.documentElement.dataset.theme);
 };
 
-async function request(path, body) {
+async function request(path, body, method = 'POST') {
   const response = await fetch('/api/' + path, body === undefined ? {} : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   });
   const result = await response.json();
   if (!response.ok) throw new Error(response.status === 401 ? '请重新从终端登录。' : result.error || '请求失败，请重试');
@@ -134,12 +139,22 @@ async function run(task, message = '正在处理…') {
   }
 }
 
+function fileGroup(item) {
+  if (item.isDirectoryGroup) return 'other';
+  if (/\.(md|markdown|html?|docx?|xlsx?|csv|pptx?|pdf|txt)$/i.test(item.displayPath)) return 'doc';
+  if (/\.(png|jpe?g|gif|webp|svg)$/i.test(item.displayPath)) return 'image';
+  if (/\.(json|ya?ml|xml|sql|py|[mc]?js|jsx|tsx?|css|vue|sh|ps1)$/i.test(item.displayPath)) return 'code';
+  return 'other';
+}
+const isOutput = i => fileGroup(i) === 'doc';
+
 function isDocument(item) {
+  if (item.toolId === 'workspace') return true;
   if (backup(item) || /^(state|cache|logs?|telemetry|database|config|settings|sessions|crashes|temp|runtime|plugins|identity)$/i.test(item.category)) return false;
-  if (/(^|\/)(\.system_generated|browser_sandbox|\.user_uploaded|file-history|blobs|node_modules|changes-detail|changes-index|artifact-index|tasks|conversations|archived_sessions|presence|workspace\/sessions|modify_backup|__workbuddy_cli_[^/]*)(\/|$)/i.test(item.displayPath)) return false;
+  if (/(^|\/)(\.system_generated|browser_sandbox|\.user_uploaded|file-history|blobs|node_modules|changes-detail|changes-index|artifact-index|tasks|conversations|archived_sessions|presence|modify_backup|__workbuddy_cli_[^/]*)(\/|$)/i.test(item.displayPath)) return false;
+  if (/(^|\/)workspace\/sessions(\/|$)/i.test(item.displayPath) && !isOutput(item)) return false;
   if (/(^|\/)(step_\d+(_hud)?\.(json|txt|png)|.*\.metadata\.json|.*\.resolved(\.\d+)?|snapfile|\.modify_backup_meta|excluded_backup_roots\.json|permission\.json|center\.backup\.lock|.*\.(pb|bin|jsonl|lock|sqlite|db|wal|shm))$/i.test(item.displayPath)) return false;
-  if (item.isDirectoryGroup) return true;
-  return /\.(md|markdown|txt|pdf|docx?|xlsx?|pptx?|csv|html?|json|ya?ml|xml|sql|py|[jt]sx?|css|vue|sh|ps1|png|jpe?g|gif|webp|svg|zip)$/i.test(item.displayPath);
+  return item.isDirectoryGroup || fileGroup(item) !== 'other' || /\.zip$/i.test(item.displayPath);
 }
 
 function indexData(snapshot) {
@@ -189,12 +204,19 @@ $('hideMenu').onclick = () => $('sidebar').classList.remove('expanded');
 $('history').onclick = () => { if (data) navigate('history'); };
 $('history').prepend(icon('clock'));
 
+function resetFilters() {
+  docType = 'doc';
+  tool = statusFilter = search.value = '';
+  order = 'size';
+  page = 0;
+  onlyWithDocs = false;
+}
 function navigate(next, id = '') {
-  if (next !== mode) { tool = ''; includeEmpty = false; }
+  if (next !== mode) resetFilters();
   mode = next;
   scope = id;
   search.value = '';
-  page = filter = 0;
+  page = 0;
   $('sidebar').classList.remove('expanded');
   render();
 }
@@ -202,10 +224,10 @@ function navigate(next, id = '') {
 function navigation() {
   const allSessions = [...sessions.values()];
   const visibleProjects = [...projects.values()].filter(p =>
-    p.projectId !== 'unclaimed' && (p.docs.length > 0 || scope === p.projectId)
+    p.projectId !== 'unclaimed' && (p.docs.length || p.sessionCount || p.isScanDir)
   );
   const unclaimed = projects.get('unclaimed');
-  const counts = { projects: visibleProjects.length, sessions: allSessions.filter(s => s.docs.length).length,
+  const counts = { projects: visibleProjects.length, sessions: allSessions.length,
     clean: bytes(size(garbage)) };
   $('modes').replaceChildren(...Object.entries(modes).map(([id, name]) => {
     const b = button(icon(id), () => navigate(id), mode === id ? 'active' : '');
@@ -218,14 +240,18 @@ function navigation() {
   const fragment = document.createDocumentFragment();
   function choice(id, name, items, toolId) {
     const b = button(null, () => navigate(mode, id), scope === id ? 'chosen' : '');
-    b.title = name + ' · ' + count(items) + ' 份文档 · ' + bytes(size(items));
+    b.title = name + ' · ' + count(items) + ' 个文件 · ' + bytes(size(items));
     b.append(toolId ? span('', 'dot ' + toolId) : icon(id ? 'folder' : 'grid'),
       span(name, 'grow clip'), span(count(items), 'count'));
-    if (mode === 'projects') b.append(el('small', '', bytes(size(items))));
+    if (mode === 'projects') {
+      const project = projects.get(id);
+      if (project?.isScanDir) b.classList.add('local-project');
+      b.append(el('small', '', project?.sessionCount ? project.sessionCount + ' 对话' : bytes(size(items))));
+    }
     fragment.append(b);
   }
   if (mode === 'projects') {
-    filters.append('项目列表 · 共 ' + count(docs) + ' 份文档');
+    filters.append('项目列表 · 共 ' + visibleProjects.length + ' 个项目', addDirectoryButton());
     choice('', '全部项目', docs);
     for (const p of visibleProjects) choice(p.projectId, p.name, p.docs);
     if (unclaimed && (unclaimed.docs.length > 0 || scope === 'unclaimed')) {
@@ -233,21 +259,22 @@ function navigation() {
     }
   } else if (mode === 'sessions') {
     const chips = box('chips');
-    for (const [id, name] of Object.entries({ '': '全部', ...tools })) {
+    for (const [id, name] of Object.entries({ '': '全部', ...aiTools })) {
       chips.append(button(name, () => { tool = id; navigate(mode); }, tool === id ? 'active' : ''));
     }
-    filters.append(chips, el('label', '', check('显示空对话', includeEmpty, value => {
-      includeEmpty = value; navigate(mode);
-    }), '显示没有文档的对话'));
+    filters.append(chips, el('label', '', check('仅看有产出文档的对话', onlyWithDocs, value => {
+      onlyWithDocs = value; navigate(mode);
+    }), '仅看有产出文档的对话'));
     choice('', '全部对话', sessionDocs());
     for (const s of allSessions) {
-      if ((!tool || s.toolId === tool) && (includeEmpty || s.docs.length))
+      if (visibleSession(s))
         choice(sessionKey(s), titleOf(s), s.docs, s.toolId);
     }
   }
   list.replaceChildren(fragment);
 }
-const sessionDocs = () => docs.filter(i => i.sessionId && sessions.has(sessionKey(i)) && (!tool || i.toolId === tool));
+const visibleSession = s => (!tool || s.toolId === tool) && (!onlyWithDocs || s.docs.some(isOutput));
+const sessionDocs = () => [...sessions.values()].filter(visibleSession).flatMap(s => s.docs);
 function render() {
   navigation();
   const project = mode === 'projects' && projects.get(scope);
@@ -259,9 +286,15 @@ function render() {
   $('title').title = $('title').textContent;
   $('summary').textContent = mode === 'clean' ? '只清理你确认的内容' : mode === 'history'
     ? sessions.size + ' 个对话 · 查看近期操作与归档' :
-    '共 ' + count(items) + ' 份文档（' + bytes(size(items)) + '）· ' + count(items.filter(pending)) + ' 份未归档';
+    '共 ' + count(items) + ' 个文件（' + bytes(size(items)) + '）· ' + count(items.filter(pending)) + ' 个未归档';
   search.closest('label').hidden = mode === 'clean';
   $('actions').replaceChildren();
+  if (mode === 'projects') {
+    const label = project ? (project.isScanDir ? '本地项目' : '关联项目') + ' · ' +
+      (project.sessionCount || 0) + ' 个对话' : '项目与文档';
+    $('actions').append(box('line', el('h3', 'grow', label), addDirectoryButton()));
+  }
+  if (mode === 'sessions') $('actions').append(renameActions());
   if (project) $('actions').append(settings(project));
   if (session) $('actions').append(sessionActions(session));
   renderContent(items);
@@ -303,27 +336,62 @@ function updateSelection() {
   const bar = $('batch');
   bar.hidden = !items.length;
   if (!items.length) return;
-  bar.replaceChildren(span('已选 ' + count(items) + (mode === 'clean' ? ' 个文件' : ' 份文档') +
+  bar.replaceChildren(span('已选 ' + count(items) + ' 个文件' +
     ' · ' + bytes(size(items)), 'grow'), button('清空勾选', () => {
       selected.clear(); updateSelection();
     }, 'plain'), button('移入回收站（删除）', () => trash(items), 'danger'));
   if (mode !== 'clean') bar.append(button('归档到项目', () => archive(items), 'primary'));
 }
 
+const statusOptions = {
+  '': ['全部状态', () => true],
+  available: ['仅看可删除（未锁定）', available],
+  pending: ['未归档', pending],
+  archived: ['已归档（可删原件）', i => i.archived && !i.staleArchive && !i.locked],
+  stale: ['原文件已更新', i => i.staleArchive],
+  locked: ['使用中', i => i.locked],
+};
+const compareTime = (a, b) => (a.modifiedAt || '').localeCompare(b.modifiedAt || '');
+const nameOrder = new Intl.Collator('zh-CN', { numeric: true });
+const sortOptions = {
+  size: ['按大小从大到小', (a, b) => b.sizeBytes - a.sizeBytes],
+  newest: ['按最新修改', (a, b) => compareTime(b, a)],
+  oldest: ['按最早修改', compareTime],
+  name: ['按文件名', (a, b) => nameOrder.compare(filename(a), filename(b))],
+};
 function documents(items) {
-  const groups = [items, items.filter(pending), items.filter(i => i.staleArchive)];
-  const rows = groups[filter], limit = 100;
+  const matches = items.filter(i => (!tool || tool === i.toolId) && statusOptions[statusFilter][1](i));
+  const groups = { doc: [], image: [], code: [], all: matches };
+  for (const item of matches) groups[fileGroup(item)]?.push(item);
+  const rows = groups[docType].sort(sortOptions[order][1]), limit = 100;
   page = Math.min(page, Math.max(0, Math.ceil(rows.length / limit) - 1));
   const current = rows.slice(page * limit, (page + 1) * limit);
   const chips = box('chips');
-  ['全部文档', '未归档', '文件已更新'].forEach((name, n) => {
-    const b = button(name, () => { filter = n; page = 0; render(); }, filter === n ? 'active' : '');
-    b.append(span(count(groups[n]), 'count'));
+  const labels = { doc: '文档产出', image: '图片媒体', code: '代码与数据', all: '全部类型' };
+  for (const [id, name] of Object.entries(labels)) {
+    const b = button(name, () => { docType = id; page = 0; render(); }, docType === id ? 'active' : '');
+    b.append(span(count(groups[id]), 'count'));
     chips.append(b);
-  });
-  const bar = box('line tabs', chips, el('label', '', selector(current, '全选本页'), '全选本页'));
-  $('content').append(bar, ...current.map(fileRow));
-  if (!rows.length) $('content').append(empty(search.value ? '没有匹配的文档，试试其他关键词' : '这里暂时没有文档'));
+  }
+  const choices = options => Object.entries(options).map(([id, [name]]) => [id, name]);
+  const status = select(choices(statusOptions), statusFilter, '文件状态');
+  const source = select([['', '全部工具'], ...Object.entries(mode === 'sessions' ? aiTools : tools)], tool, '工具');
+  const sort = select(choices(sortOptions), order, '排序');
+  status.onchange = () => { statusFilter = status.value; page = 0; render(); };
+  source.onchange = () => {
+    tool = source.value;
+    if (mode === 'sessions' && scope && tool && sessions.get(scope)?.toolId !== tool) scope = '';
+    page = 0;
+    render();
+  };
+  sort.onchange = () => { order = sort.value; page = 0; render(); };
+  const bar = box('line filter-bar', status, source, sort,
+    button('重置筛选', () => { resetFilters(); render(); }, 'plain'),
+    el('label', '', selector(current, '全选本页'), '全选本页'));
+  $('content').append(box('line tabs', chips, span('匹配 ' + count(rows) + ' 份 · ' + bytes(size(rows)))), bar,
+    ...current.map(fileRow));
+  if (!rows.length) $('content').append(empty(matches.length ? '此类型没有匹配的文件，可切换至「全部类型」' :
+    search.value || statusFilter || tool ? '没有匹配的文件，试试重置筛选' : '这里暂时没有文件'));
   if (rows.length > limit) $('content').append(box('line pager',
     button('上一页', () => { page--; render(); }, '', !page),
     span((page + 1) + ' / ' + Math.ceil(rows.length / limit)),
@@ -361,7 +429,8 @@ function fileRow(i) {
   const owner = session && mode === 'projects' ? titleOf(session) :
     session && !scope ? titleOf(session) + ' · ' + project : project;
   const path = i.displayPath.split('/').slice(-3, -1).join('/');
-  const subtitle = box('line meta', badge(i.toolId), span([owner, path].filter(Boolean).join(' · '), 'clip'));
+  const subtitle = box('line meta', badge(i.toolId),
+    span([owner, path].filter(Boolean).join(' · '), 'grow clip'), i.modifiedAt && el('time', '', formatTime(i.modifiedAt)));
   const info = box('grow', box('line', el('strong', 'clip', name),
     i.isDirectoryGroup ? span('· ' + i.fileCount + ' 个文件') : null), subtitle);
   info.title = i.displayPath;
@@ -509,7 +578,7 @@ function cleanup() {
     }
     return box('section', el('label', '', selector(list, name), name), rows);
   }
-  for (const id of Object.keys(tools)) {
+  for (const id of Object.keys(aiTools)) {
     const items = data.items.filter(i => i.toolId === id);
     const caches = items.filter(safe);
     const history = items.filter(i => i.riskTier !== 'protected' && (backup(i) || i.riskTier === 'history'));
@@ -519,6 +588,34 @@ function cleanup() {
         ' 项账号、记忆与核心数据库（禁止清理）')));
   }
   $('content').append(cards);
+}
+
+function addDirectoryButton() {
+  return button('+ 添加本地项目目录', () => run(async () => {
+    const { dirs } = await request('scan-dirs');
+    const path = field('项目目录的完整路径');
+    const name = field('项目名称（选填，默认使用目录名）');
+    const list = box('details directory-list');
+    for (const dir of dirs) {
+      list.append(box('line detail', box('grow', el('strong', '', dir.name), el('small', '', dir.dirPath)),
+        button('移除扫描', () => run(async () => {
+          await request('scan-dirs', { dirPath: dir.dirPath }, 'DELETE');
+          notice('已停止扫描该目录，原文件保留。');
+          await scan();
+        }))));
+    }
+    popup('本地项目目录', el('small', '', '扫描已有文件，最多 6 层、5,000 个文件。移除扫描不会删除原文件。'),
+      path, name, button('添加并扫描', () => run(async () => {
+        if (!path.value.trim()) throw new Error('请填写项目目录的完整路径。');
+        await request('scan-dirs', { dirPath: path.value.trim(), name: name.value.trim() || undefined });
+        resetFilters();
+        scope = '';
+        $('sidebar').classList.remove('expanded');
+        notice('已添加本地项目目录。');
+        await scan();
+      }, '正在扫描本地项目…'), 'primary'),
+      el('strong', '', '已添加目录（' + dirs.length + '）'), list);
+  }, '正在读取项目目录…'), 'add-dir');
 }
 
 function archiveOptions() {
@@ -544,29 +641,69 @@ function settings(p) {
 }
 
 function archive(items) {
-  const choices = [...projects.values()].filter(p => items.every(i =>
-    i.projectIds.includes(p.projectId) || i.projectIds.includes('unclaimed')));
-  if (!choices.length) return popup('归档到项目', box('', '所选文档来自不同项目，请按项目分别归档。'));
-  const preferred = choices.find(p => mode === 'projects' && scope === p.projectId) ||
-    choices.find(p => items[0].projectIds.includes(p.projectId)) || choices[0];
-  const picker = select(choices.map(p => [p.projectId, p.name]), preferred.projectId, '归档项目');
+  const outputs = items.filter(isOutput);
+  const others = count(items) - count(outputs);
+  const breakdown = '已选 ' + count(items) + ' 份：文档产出 ' + count(outputs) + ' 份 · 代码/图片/其他 ' + others + ' 份';
+  const picker = select([], '', '归档项目');
   const path = field('归档文件夹，例如 ~/Documents/AI 归档');
+  const warning = box('orange', '所选文件来自不同项目，请按项目分别归档。');
+  let batch = items;
   picker.onchange = () => {
     const p = projects.get(picker.value);
-    path.value = p.draft ?? p.archiveTargetDir ?? '';
+    path.value = p?.draft ?? p?.archiveTargetDir ?? '';
   };
-  picker.onchange();
-  popup('归档到项目', box('', '复制 ' + count(items) + ' 份文档，保留原文件。新位置会保存为项目归档文件夹。'),
-    picker, path, archiveOptions(), button('确认归档', () => run(async () => {
-      const p = projects.get(picker.value);
-      if (!path.value.trim()) throw new Error('请填写归档文件夹。');
-      if (path.value.trim() !== p.archiveTargetDir) await saveTarget(p, path.value.trim());
-      const r = await request('archive', { itemIds: items.map(i => i.itemId), projectId: p.projectId,
-        onConflict: conflict, writeRedirectStub: stub });
-      notice('已归档 ' + r.archivedCount + ' 份 · 跳过 ' + (r.skippedConflictCount + r.skippedDedupeCount) +
-        ' 份 · 失败 ' + r.failedCount + ' 份', r.handoffNoticeText && copyButton('复制告知对话文本', r.handoffNoticeText));
-      await scan();
-    }, '正在复制并校验文档…'), 'primary'));
+  const archiveMode = select([
+    ['direct', '单文档直接归档（适合 MD / HTML / Office / PDF）'],
+    ['folder', '按子目录整批归档（适合代码 / JSON 打包）'],
+  ], outputs.length ? 'direct' : 'folder', '归档方式');
+  const today = formatTime(new Date()).slice(0, 10).replaceAll('-', '');
+  const folder = field('归档子目录名', '归档_' + today);
+  archiveMode.onchange = () => { folder.hidden = archiveMode.value !== 'folder'; };
+  archiveMode.onchange();
+  const keepOnlyDocs = '仅归档文档产出（跳过代码/JSON与图片）';
+  const autoTrash = '归档校验通过后自动将原文件移入回收站';
+  const trashSource = check(autoTrash, true, updateConfirm);
+  const confirm = button('', () => run(async () => {
+    const p = projects.get(picker.value);
+    const subdir = archiveMode.value === 'folder' ? folder.value.trim() : '';
+    if (!path.value.trim()) throw new Error('请填写归档文件夹。');
+    if (archiveMode.value === 'folder' && (!subdir || /[\\/:*?"<>|]|\.$/.test(subdir))) {
+      throw new Error('请输入一个有效的子目录名，不要包含路径。');
+    }
+    if (path.value.trim() !== p.archiveTargetDir) await saveTarget(p, path.value.trim());
+    const targetDir = subdir ? p.archiveTargetDir.replace(/[\\/]+$/, '') + '/' + subdir : p.archiveTargetDir;
+    const r = await request('archive', { itemIds: batch.map(i => i.itemId), projectId: p.projectId,
+      targetDir, onConflict: conflict, writeRedirectStub: stub, trashSourceAfterVerify: trashSource.checked });
+    notice('已归档 ' + r.archivedCount + ' 份 · 跳过 ' + (r.skippedConflictCount + r.skippedDedupeCount) +
+      ' 份 · 失败 ' + r.failedCount + ' 份 · 原文件移入回收站 ' + r.trashedSourceCount + ' 份' +
+      (r.trashFailedCount ? ' · 移入失败 ' + r.trashFailedCount + ' 份' : ''),
+      r.handoffNoticeText && copyButton('复制告知对话文本', r.handoffNoticeText));
+    await scan();
+  }, '正在复制并校验文件…'), 'primary');
+  function updateConfirm() {
+    confirm.textContent = '确认归档 ' + count(batch) + ' 份' + (trashSource.checked ? '，校验后回收原件' : '，保留原件');
+  }
+  function updateBatch(onlyDocs) {
+    batch = onlyDocs ? outputs : items;
+    const choices = [...projects.values()].filter(p => batch.every(i =>
+      i.projectIds.includes(p.projectId) || i.projectIds.includes('unclaimed')));
+    const preferred = choices.find(p => p.projectId === picker.value) ||
+      choices.find(p => mode === 'projects' && scope === p.projectId) ||
+      choices.find(p => batch[0].projectIds.includes(p.projectId)) || choices[0];
+    confirm.disabled = picker.disabled = path.disabled = !preferred;
+    warning.hidden = !!preferred;
+    const previous = picker.value;
+    picker.replaceChildren(...choices.map(p => new Option(p.name, p.projectId)));
+    picker.value = preferred?.projectId || '';
+    if (previous !== picker.value) picker.onchange();
+    updateConfirm();
+  }
+  updateBatch(false);
+  popup('归档到项目', el('strong', '', breakdown),
+    ...(outputs.length && others ? [el('label', '', check(keepOnlyDocs, false, updateBatch), keepOnlyDocs)] : []),
+    warning, picker, path, el('small', '', '此位置将保存为项目归档文件夹。'),
+    archiveMode, folder, archiveOptions(), el('label', '', trashSource, autoTrash),
+    el('small', '', '仅回收本次成功复制并校验的单个文件。跳过、失败、使用中或成组目录的原件将保留。'), confirm);
 }
 function copyButton(label, value) {
   const b = button(label, async () => {
@@ -577,29 +714,44 @@ function copyButton(label, value) {
 }
 
 function sessionActions(s) {
-  return box('line shortcuts', button('重命名', () => rename([s])), button('生成续聊包', () => handoff(s), 'primary'));
+  return box('line shortcuts', button('重命名对话', () => rename([s])), button('生成续聊包', () => handoff(s), 'primary'));
 }
+const renameTemplate = '{MMDD}|{type}|{topic}';
+function renameActions() {
+  const all = [...sessions.values()];
+  const unnamed = all.filter(s => !sessionName(s));
+  return box('line card settings', box('grow', el('strong', '', '共 ' + all.length + ' 个对话 · ' +
+    unnamed.length + ' 个未命名'), el('small', '', '范围为全部工具，预览后可单独勾选。')),
+    button('一键重写未命名对话 (' + unnamed.length + ')', () => previewRename(unnamed, { template: renameTemplate }),
+      'primary', !unnamed.length),
+    button('批量规范全部对话名', () => rename(all, true), '', !all.length));
+}
+
 function rename(list, batch = false) {
-  const input = field(batch ? '改名模板' : '新对话名', batch ? '{MMDD}|{type}|{topic}' : titleOf(list[0]));
-  popup(batch ? '批量重命名' : '重命名对话', input, button('预览新名称', () => run(async () => {
+  const input = field(batch ? '改名模板' : '新对话名', batch ? renameTemplate : sessionName(list[0]));
+  popup(batch ? '批量重命名' : '重命名对话', input, button('预览新名称', () => {
     const value = input.value.trim();
-    if (!value) throw new Error('名称不能为空');
-    const rows = await request('rename/preview', { sessionIds: list.map(s => s.sessionId),
-      ...(batch ? { template: value } : { overrides: { [list[0].sessionId]: { customTitle: value } } }) });
+    if (!value) return input.focus();
+    previewRename(list, batch ? { template: value } : { overrides: { [sessionKey(list[0])]: { customTitle: value } } });
+  }, 'primary'));
+}
+function previewRename(list, options) {
+  run(async () => {
+    const rows = await request('rename/preview', { sessionIds: list.map(sessionKey), ...options });
     const chosen = new Set(rows);
     const details = box('details');
     for (const row of rows) details.append(el('label', 'detail',
       check(row.proposedTitle, true, v => v ? chosen.add(row) : chosen.delete(row)),
-      box('grow', row.currentCanonicalTitle + ' → ' + row.proposedTitle,
-        el('small', '', row.willNativeRename ? '同步到原对话' : '仅在本机显示'))));
+      box('grow', titleOf(sessions.get(sessionKey(row))) + ' → ', el('strong', '', row.proposedTitle),
+        el('small', '', tools[row.toolId] + ' · ' + (row.willNativeRename ? '将同步写入原工具' : '仅在本机显示')))));
     popup('确认新名称', details, button('应用改名', () => run(async () => {
       if (!chosen.size) throw new Error('请先选择对话');
-      const items = [...chosen].map(row => ({ sessionId: row.sessionId, newTitle: row.proposedTitle }));
+      const items = [...chosen].map(row => ({ toolId: row.toolId, sessionId: row.sessionId, newTitle: row.proposedTitle }));
       const result = await request('rename/apply', { items });
       notice('已同步 ' + result.nativeRenamed + ' 个 · 本机改名 ' + result.localAliased + ' 个 · 失败 ' + result.failed + ' 个');
       await scan();
     }), 'primary', !rows.length));
-  }), 'primary'));
+  }, '正在生成改名预览…');
 }
 
 function handoff(s) {
@@ -621,7 +773,7 @@ function historyView(list) {
     button('查看操作与归档历史', () => run(records))));
   for (const s of list) $('content').append(box('line card row', badge(s.toolId),
     box('grow', el('strong', 'clip', titleOf(s)), el('small', '', (s.isLocalAlias ? '本机别名 · ' : '') +
-      new Date(s.updatedAt).toLocaleDateString() + ' · ' + count(s.docs) + ' 份文档')), sessionActions(s)));
+      new Date(s.updatedAt).toLocaleDateString() + ' · ' + count(s.docs) + ' 个文件')), sessionActions(s)));
   if (!list.length) $('content').append(empty('没有匹配的对话'));
 }
 async function records() {

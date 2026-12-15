@@ -44,6 +44,7 @@ interface CleanOptions extends Consent {
   allowedRoots: string[];
   trashFn?: (paths: string[]) => Promise<void>;
   isLockedFn?: (item: ScanItem) => Promise<boolean>;
+  verifyBeforeTrash?: (item: ScanItem) => Promise<boolean>;
 }
 
 async function systemTrash(paths: string[]): Promise<void> {
@@ -82,9 +83,10 @@ export async function executeTrashClean(
         if (!stat.isFile() || stat.size !== item.sizeBytes) throw new Error();
         size = stat.size;
       }
+      if (options.verifyBeforeTrash && !await options.verifyBeforeTrash(item)) throw new Error();
     } catch {
       result.skippedCount++;
-      result.errors.push(item.itemId + ' 路径、大小或锁状态校验未通过');
+      result.errors.push(item.itemId + ' 路径、大小、摘要或锁状态校验未通过');
       continue;
     }
 

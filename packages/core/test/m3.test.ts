@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   AgentBayLedger, applyRenames, archiveItems, generateHandoffCard, previewTemplateRenames,
@@ -36,6 +37,113 @@ test('templates infer a type, strip boilerplate and allow partial or full overri
   assert.equal(previewTemplateRenames([session], {
     overrides: { demo: { customTitle: '自定义' } },
   })[0].proposedTitle, '自定义');
+});
+
+test('preview ignores UUID placeholders and prefers canonical, native and then offline topics', () => {
+  const id = '00000000-0000-0000-0000-000000000001';
+  const row = { ...session, sessionId: id, canonicalTitle: id, nativeTitle: id, suggestedTopic: '修复连接' };
+  const titles = previewTemplateRenames([
+    { ...row, canonicalTitle: '部署工具', nativeTitle: '分析速度' },
+    { ...row, nativeTitle: '分析速度' }, row, { ...row, suggestedTopic: '' },
+  ]).map(r => r.proposedTitle);
+  assert.deepEqual(titles, ['0307|发布|部署工具', '0307|研究|速度', '0307|修复|连接', '0307|功能|对话摘要']);
+  assert.equal(previewTemplateRenames([row], { template: id })[0].proposedTitle, '对话摘要');
+});
+
+async function nativeFixture(t: test.TestContext) {
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-native-'));
+  const ledger = new AgentBayLedger(':memory:');
+  const token = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  t.after(async () => {
+    if (token !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = token;
+    ledger.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  return { root, ledger };
+}
+
+test('WorkBuddy sync updates custom_title and timestamp, and rejects missing sessions', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const request = { ...session, toolId: 'workbuddy' as const, newTitle: '更新标题' };
+  const options = { toolRoots: { workbuddy: root } };
+  assert.equal(previewTemplateRenames([request], options)[0].willNativeRename, false);
+  const db = new DatabaseSync(path.join(root, 'workbuddy.db'));
+  try {
+    db.exec("CREATE TABLE sessions(id TEXT, custom_title TEXT, updated_at INTEGER); INSERT INTO sessions VALUES('demo', '', 0)");
+    assert.equal(previewTemplateRenames([request], options)[0].willNativeRename, true);
+    const start = Date.now();
+    const result = await applyRenames([request, { ...request, sessionId: 'missing' }], ledger, options);
+    assert.deepEqual([result.nativeRenamed, result.failed, result.localAliased], [1, 1, 0]);
+    assert.equal(ledger.listSessionAliases().length, 1);
+    const row = db.prepare('SELECT custom_title, updated_at FROM sessions').get()!;
+    assert.equal(row.custom_title, request.newTitle);
+    assert.ok(Number(row.updated_at) >= start);
+    const calls: string[] = [];
+    await applyRenames([request], ledger, {
+      ...options, workbuddyRenameFn: async id => { calls.push(id); },
+    });
+    assert.deepEqual(calls, ['demo']);
+  } finally { db.close(); }
+});
+
+test('Codex sync appends one timestamped JSON line per rename without truncating the index', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const file = path.join(root, 'session_index.jsonl');
+  const options = { toolRoots: { codex: root } };
+  assert.equal(previewTemplateRenames([session], options)[0].willNativeRename, true);
+  const existing = JSON.stringify({ id: 'another' });
+  await writeFile(file, existing);
+  const titles = ['旧标题', '新"标题\n测试'];
+  const result = await applyRenames(titles.map(newTitle => ({ ...session, newTitle })), ledger, options);
+  assert.equal(result.nativeRenamed, 2);
+  const lines = (await readFile(file, 'utf8')).split('\n');
+  assert.equal(lines.shift(), existing);
+  assert.equal(lines.pop(), '');
+  assert.deepEqual(lines.map(line => {
+    const record = JSON.parse(line);
+    assert.equal(record.id, session.sessionId);
+    assert.equal(record.updated_at, new Date(record.updated_at).toISOString());
+    return record.thread_name;
+  }), titles);
+});
+
+test('offline Antigravity sync preserves annotation fields, escapes bytes and updates SQLite', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const request = { ...session, toolId: 'antigravity' as const, newTitle: '功"\\\n' };
+  const options = { toolRoots: { antigravity: root } };
+  const file = path.join(root, 'annotations', 'demo.pbtxt');
+  assert.equal(previewTemplateRenames([request], options)[0].willNativeRename, true);
+  assert.equal((await applyRenames([request], ledger, options)).nativeRenamed, 1);
+  const field = 'title: "\\345\\212\\237\\"\\\\\\012"';
+  assert.equal(await readFile(file, 'utf8'), field + '\n');
+  await writeFile(file, 'pinned: true\r\ntitle: "old" # annotation\r\ncount: 3\r\n');
+  const db = new DatabaseSync(path.join(root, 'conversation_summaries.db'));
+  try {
+    db.exec("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT); INSERT INTO conversation_summaries VALUES('demo', 'old')");
+    assert.equal((await applyRenames([request], ledger, options)).nativeRenamed, 1);
+    assert.equal(await readFile(file, 'utf8'), 'pinned: true\r\n' + field + ' # annotation\r\ncount: 3\r\n');
+    assert.equal(db.prepare('SELECT title FROM conversation_summaries').get()?.title, request.newTitle);
+    db.exec('DROP TABLE conversation_summaries');
+    assert.equal((await applyRenames([{ ...request, newTitle: 'failed' }], ledger, options)).failed, 1);
+    assert.ok((await readFile(file, 'utf8')).includes(field));
+    assert.deepEqual(await readdir(path.dirname(file)), ['demo.pbtxt']);
+  } finally { db.close(); }
+});
+
+test('native rename rejects traversal and linked destinations', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const outside = path.join(root, 'outside');
+  const linked = path.join(root, 'linked');
+  await mkdir(outside);
+  await symlink(outside, linked, 'junction');
+  const request = { ...session, toolId: 'antigravity' as const, newTitle: 'title' };
+  const result = await applyRenames([request, { ...request, sessionId: '../escape' },
+    { ...request, toolId: 'codex' }], ledger, { toolRoots: { antigravity: linked, codex: linked } });
+  assert.equal(result.failed, 3);
+  assert.match(result.results[1].error!, /Invalid Antigravity session ID/);
+  assert.deepEqual(await readdir(outside), []);
+  assert.equal(ledger.listSessionAliases().length, 0);
 });
 
 test('bridges, per-tool alias keys, fallback and rename audit', async t => {

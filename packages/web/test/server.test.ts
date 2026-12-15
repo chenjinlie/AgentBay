@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, symlink, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, symlink, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -267,6 +267,7 @@ test('project target, verified archive, history and rescan', async t => {
   await api('/api/archive', { ...archive, onConflict: 'overwrite' }, 400);
   const result = await api('/api/archive', archive);
   assert.equal(result.archivedCount, 1);
+  assert.equal(result.trashedSourceCount, 0);
   assert.equal(result.failedCount, 0);
   assert.match(result.manifestPath, /manifest.json$/);
   assert.ok(result.handoffNoticeText);
@@ -358,4 +359,93 @@ test('injected native rename keeps the original title searchable', async t => {
   assert.equal(session.canonicalTitle, 'Updated');
   assert.equal(session.nativeTitle, 'Original');
   assert.equal(session.isLocalAlias, false);
+});
+
+test('authenticated directory registration, verified archive cleanup and removal refresh the snapshot', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-dirs-'));
+  const dirPath = path.join(homeDir, 'notes');
+  const targetDir = path.join(homeDir, 'exports');
+  const codex = path.join(homeDir, 'tools', 'codex');
+  const file = path.join(dirPath, 'notes.md');
+  const recycled = path.join(homeDir, 'recycled');
+  const { app } = createServer({
+    homeDir, token, ledgerDbPath: path.join(homeDir, 'ledger.sqlite'), allowedArchiveRoots: [homeDir],
+    rootOverrides: { codex }, trashFn: async ([source]) => { await rename(source, recycled); },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(homeDir, { recursive: true, force: true });
+  });
+  await mkdir(dirPath);
+  await mkdir(path.join(codex, 'sessions'), { recursive: true });
+  await writeFile(path.join(codex, 'sessions', 'demo.jsonl'), '{}');
+  const link = path.join(homeDir, 'link');
+  await symlink(dirPath, link, 'junction');
+  const dirs = '/api/scan-dirs';
+  const api = async (url: string, payload?: Record<string, unknown>, status = 200, method: 'POST' | 'DELETE' = 'POST') => {
+    const response = await app.inject({ url, headers, method: payload ? method : 'GET', payload });
+    assert.equal(response.statusCode, status, response.body);
+    return response.json();
+  };
+  assert.equal((await app.inject({ url: dirs, headers: { host } })).statusCode, 401);
+  assert.deepEqual((await api(dirs)).dirs, []);
+  for (const invalid of [link, codex, path.dirname(codex), path.dirname(homeDir), file, 'relative']) {
+    await api(dirs, { dirPath: invalid }, 400);
+  }
+  const registered = await api(dirs, { dirPath, name: 'Notes' });
+  assert.equal(registered.dirs[0].name, 'Notes');
+  assert.deepEqual(await api(dirs), registered);
+  const first = await api('/api/scan', {});
+  assert.ok(first.projects.some((p: { isScanDir: boolean; name: string }) => p.isScanDir && p.name === 'Notes'));
+  const [row] = await api('/api/rename/preview', { sessionIds: ['demo'] });
+  assert.equal(row.willNativeRename, true);
+  const result = await api('/api/rename/apply', { items: [{ sessionId: 'demo', newTitle: 'New title' }] });
+  assert.equal(result.nativeRenamed, 1);
+  assert.equal(JSON.parse(await readFile(path.join(codex, 'session_index.jsonl'), 'utf8')).thread_name, 'New title');
+  await writeFile(file, 'report');
+  const scan = await api('/api/scan', {});
+  const item = scan.items.find((i: { toolId: string }) => i.toolId === 'workspace');
+  const archive = { projectId: item.projectId, itemIds: [item.itemId], targetDir };
+  await api('/api/archive', { ...archive, trashSourceAfterVerify: 'true' }, 400);
+  const saved = await api('/api/archive', { ...archive, trashSourceAfterVerify: true });
+  assert.equal(saved.trashedSourceCount, 1);
+  assert.equal(await readFile(recycled, 'utf8'), 'report');
+  assert.equal(await readFile(path.join(targetDir, 'notes.md'), 'utf8'), 'report');
+  assert.equal((await api('/api/search?q=notes.md')).items.length, 0);
+  assert.equal((await api('/api/overview')).trashedBytes, 6);
+  await writeFile(file, 'kept');
+  assert.deepEqual((await api(dirs, { dirPath }, 200, 'DELETE')).dirs, []);
+  assert.equal((await api('/api/search?q=notes.md')).items.length, 0);
+  assert.equal(await readFile(file, 'utf8'), 'kept');
+});
+
+test('batch rename disambiguates matching session IDs across tools and rejects ambiguous requests', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-batch-'));
+  const calls: string[] = [];
+  const { app } = createServer({
+    homeDir, token, ledgerDbPath: ':memory:',
+    codexRenameFn: async (_, title) => { calls.push('codex:' + title); },
+    workbuddyRenameFn: async (_, title) => { calls.push('workbuddy:' + title); },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(homeDir, { recursive: true, force: true });
+  });
+  for (const tool of ['.codex', '.workbuddy']) {
+    const dir = path.join(homeDir, tool, 'sessions');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'shared.jsonl'), '{}');
+  }
+  const post = (url: string, payload: Record<string, unknown>) =>
+    app.inject({ url, headers, method: 'POST', payload });
+  await post('/api/scan', {});
+  const items = ['codex', 'workbuddy'].map(toolId => ({ toolId, sessionId: 'shared', newTitle: toolId }));
+  const preview = await post('/api/rename/preview', { sessionIds: ['workbuddy:shared'] });
+  assert.deepEqual(preview.json().map((r: { toolId: string }) => r.toolId), ['workbuddy']);
+  for (const invalid of [[{ sessionId: 'shared', newTitle: 'ambiguous' }], [items[0], items[0]]]) {
+    assert.equal((await post('/api/rename/apply', { items: invalid })).statusCode, 400);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal((await post('/api/rename/apply', { items })).json().nativeRenamed, 2);
+  assert.deepEqual(calls, ['codex:codex', 'workbuddy:workbuddy']);
 });

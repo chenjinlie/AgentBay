@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readdir, unlink, writeFile } from 'node:fs/promises
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { ScanRegistry } from './adapters.js';
+import { createDryRunPlan, executeTrashClean } from './cleaner.js';
 import type { AgentBayLedger } from './ledger.js';
 import { assertSafeArchiveTargetDir, manifestPathFor, portablePath, readArchiveManifest } from './manifest.js';
 import { assertPathWithinAllowedRoots, rejectSymlinkOrJunction, isRedirectStub } from './security.js';
@@ -14,6 +15,7 @@ export { assertSafeArchiveTargetDir, portablePath };
 interface ArchiveOptions {
   allowedRoots: string[];
   allowedArchiveRoots?: string[];
+  trashFn?: (paths: string[]) => Promise<void>;
 }
 
 export async function digest(file: string) {
@@ -136,6 +138,7 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
   }
   const result = {
     archivedCount: 0, skippedDedupeCount: 0, skippedConflictCount: 0, versionedCount: 0, failedCount: 0,
+    trashedSourceCount: 0, trashedBytes: 0, trashFailedCount: 0,
     manifestPath: manifestPathFor(dir), stubPaths: [] as string[], entries: [] as ArchiveManifestEntry[],
   };
   const items = [...new Set(request.itemIds)].map(id => {
@@ -145,6 +148,7 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
     if (ids.length && !ids.includes('unclaimed') && !ids.includes(projectId)) throw new Error('Project mismatch');
     return item;
   });
+  const verified = new Map<string, ArchiveManifestEntry>();
   async function archiveFile(item: ScanItem, op: LedgerEntry) {
     const source = op.sourcePath;
     assertSafeArchiveTargetDir(dir, options.allowedArchiveRoots);
@@ -179,6 +183,9 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
     else {
       result.archivedCount++;
       if (dest.versioned) result.versionedCount++;
+      if (request.trashSourceAfterVerify === true && !item.isDirectoryGroup && !item.locked) {
+        verified.set(item.itemId, entry);
+      }
     }
   }
 
@@ -208,10 +215,30 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
       fail(processed ? pending(item, item.path, dir) : initial, error);
     }
   }
+  // Only new, completed copies from this invocation can authorize cleanup.
+  if (verified.size) {
+    const consent = { allowConfirmItems: true };
+    const plan = createDryRunPlan(registry, [...verified.keys()], consent);
+    const clean = await executeTrashClean(plan, registry, ledger, {
+      ...consent, allowedRoots: options.allowedRoots, trashFn: options.trashFn,
+      async verifyBeforeTrash(item) {
+        const entry = verified.get(item.itemId);
+        return !!entry && !item.isDirectoryGroup && entry.originalPath === item.path &&
+          await existingDigest(entry.archivedPath) === entry.sha256 &&
+          await existingDigest(item.path) === entry.sha256;
+      },
+    });
+    result.trashedSourceCount = clean.trashedCount;
+    result.trashedBytes = clean.trashedBytes;
+    result.trashFailedCount = clean.failedCount;
+  }
   const handoffNoticeText = [
     request.copyNotificationPrefix ?? '归档通知', '项目 ' + projectId + ' 已复制并校验 ' + result.archivedCount +
       ' 份文件，去重 ' + result.skippedDedupeCount + ' 份，冲突跳过 ' + result.skippedConflictCount +
-      ' 份，失败 ' + result.failedCount + ' 项。源文件已保留。',
+      ' 份，失败 ' + result.failedCount + ' 项。' +
+      (request.trashSourceAfterVerify === true
+        ? '已将 ' + result.trashedSourceCount + ' 份原文件移入回收站，其余原文件保留。'
+        : '源文件已保留。'),
     ...(result.entries.length ? ['归档清单：' + portablePath(result.manifestPath)] : []),
   ].join('\n');
   return { ...result, handoffNoticeText };

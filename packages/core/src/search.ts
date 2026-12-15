@@ -29,6 +29,7 @@ export function searchWorkspace(snapshot: Workspace, query: string) {
     ...session,
     canonicalTitle: redact(session.canonicalTitle),
     nativeTitle: redact(session.nativeTitle),
+    ...(session.suggestedTopic ? { suggestedTopic: redact(session.suggestedTopic) } : {}),
   })).filter(s => matches(s.toolId, s.canonicalTitle, s.nativeTitle, s.sessionId) ||
     s.projectIds.some(id => projects.has(id)));
   const keys = new Set(sessions.map(s => s.toolId + ':' + s.sessionId));

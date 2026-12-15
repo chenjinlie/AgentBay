@@ -1,4 +1,4 @@
-export type ToolId = 'antigravity' | 'codex' | 'workbuddy';
+export type ToolId = 'antigravity' | 'codex' | 'workbuddy' | 'workspace';
 export type RiskTier = 'safe' | 'confirm' | 'history' | 'protected';
 
 export interface AdapterCapabilities {
@@ -32,6 +32,7 @@ export interface SessionRecord {
   toolId: ToolId;
   canonicalTitle: string;
   nativeTitle: string;
+  suggestedTopic?: string;
   isLocalAlias: boolean;
   projectIds: string[];
   updatedAt: string;
@@ -51,6 +52,7 @@ export interface ArchiveRequest {
   projectId: string;
   onConflict?: 'version' | 'skip';
   writeRedirectStub?: boolean;
+  trashSourceAfterVerify?: boolean;
   copyNotificationPrefix?: string;
 }
 

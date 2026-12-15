@@ -22,6 +22,7 @@ interface ServerOptions {
   allowedArchiveRoots?: string[];
   antigravityRenameFn?: (sessionId: string, title: string) => Promise<void>;
   codexRenameFn?: (sessionId: string, title: string) => Promise<void>;
+  workbuddyRenameFn?: (sessionId: string, title: string) => Promise<void>;
   trashFn?: (paths: string[]) => Promise<void>;
   openFileFn?: (targetPath: string, reveal: boolean) => Promise<void>;
 }
@@ -95,11 +96,14 @@ function stringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === 'string');
 }
 
-// The API addresses sessions by ID alone. Never choose between tools sharing an ID.
+// Keep bare IDs for older clients, but never guess when tools share an ID.
+const sessionKey = (s: Pick<SessionRecord, 'toolId' | 'sessionId'>) => s.toolId + ':' + s.sessionId;
 function indexSessions(sessions: SessionRecord[]) {
   const index = new Map<string, SessionRecord | undefined>();
   for (const session of sessions) {
-    index.set(session.sessionId, index.has(session.sessionId) ? undefined : session);
+    for (const id of [session.sessionId, sessionKey(session)]) {
+      index.set(id, index.has(id) ? undefined : session);
+    }
   }
   return index;
 }
@@ -173,6 +177,25 @@ export function createServer(options: ServerOptions = {}) {
   let trashedBytes = 0;
   app.addHook('onClose', async () => { ledger?.close(); });
 
+  function getLedger() {
+    return ledger ??= new AgentBayLedger(options.ledgerDbPath);
+  }
+
+  function scan() {
+    pending = undefined;
+    return scanAllTools({
+      homeDir: options.homeDir, rulesDir: options.rulesDir, rootOverrides: options.rootOverrides,
+      allowedArchiveRoots: options.allowedArchiveRoots, ledger: getLedger(),
+    });
+  }
+
+  function renameBridges() {
+    return {
+      toolRoots: snapshot?.toolRoots, antigravityRenameFn: options.antigravityRenameFn,
+      codexRenameFn: options.codexRenameFn, workbuddyRenameFn: options.workbuddyRenameFn,
+    };
+  }
+
   function overview() {
     return {
       projectCount: 0, reclaimableBytes: 0, pendingArchives: 0, unnamedSessions: 0,
@@ -185,14 +208,10 @@ export function createServer(options: ServerOptions = {}) {
     if (req.body != null && !validBody(req.body, [])) return reply.code(400).send({ error: '无需扫描参数' });
     if (busy) return reply.code(409).send({ error: '操作进行中' });
     busy = true;
-    pending = undefined;
     snapshot = undefined;
     try {
-      ledger ??= new AgentBayLedger(options.ledgerDbPath);
-      snapshot = await scanAllTools({
-        homeDir: options.homeDir, rulesDir: options.rulesDir, rootOverrides: options.rootOverrides, ledger,
-      });
-      const scanLedger = ledger;
+      snapshot = await scan();
+      const scanLedger = getLedger();
       const items = snapshot.items.map(item => {
         const fields = displayItem(item);
         const archived = item.isDirectoryGroup
@@ -202,9 +221,9 @@ export function createServer(options: ServerOptions = {}) {
       });
       return {
         overview: overview(),
-        archivedCount: ledger.countArchives(),
-        projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir }) =>
-          ({ projectId, name, itemCount, sizeBytes, sessionCount,
+        archivedCount: scanLedger.countArchives(),
+        projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir, isScanDir }) =>
+          ({ projectId, name, itemCount, sizeBytes, sessionCount, isScanDir,
             archiveTargetDir: archiveTargetDir && portablePath(archiveTargetDir) })),
         unclaimed: items.filter(item => item.projectId === 'unclaimed'),
         items,
@@ -260,19 +279,72 @@ export function createServer(options: ServerOptions = {}) {
     return { ok: true };
   });
 
-  function safeTarget(value: unknown) {
+  function safeTarget(value: unknown, scanDir = false) {
     if (typeof value !== 'string' || !value.trim() || !snapshot) return;
     try {
       const target = assertSafeArchiveTargetDir(value.trim(), options.allowedArchiveRoots);
       for (const root of snapshot.allowedRoots) {
         const rel = path.relative(root, target);
         if (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) return;
+        if (scanDir) {
+          const reverse = path.relative(target, root);
+          if (reverse !== '..' && !reverse.startsWith('..' + path.sep) && !path.isAbsolute(reverse)) return;
+        }
       }
       return target;
     } catch {
       return;
     }
   }
+
+  app.get('/api/scan-dirs', async () => ({ dirs: getLedger().listScanDirs() }));
+
+  app.post('/api/scan-dirs', async (req, reply) => {
+    const body = req.body;
+    if (!validBody(body, ['dirPath', 'name']) || typeof body.dirPath !== 'string' ||
+        (body.name !== undefined && typeof body.name !== 'string')) {
+      return reply.code(400).send({ error: '目录参数无效' });
+    }
+    if (busy) return reply.code(409).send({ error: '操作进行中' });
+    busy = true;
+    try {
+      snapshot ??= await scan();
+      const dirPath = safeTarget(body.dirPath, true);
+      if (!dirPath) return reply.code(400).send({ error: '请选择允许范围内且与现有扫描目录不重叠的目录' });
+      try {
+        await rejectSymlinkOrJunction(dirPath);
+        if (!(await lstat(dirPath)).isDirectory()) throw new Error();
+      } catch {
+        return reply.code(400).send({ error: '目录不存在或不可访问' });
+      }
+      getLedger().addScanDir(dirPath, body.name?.trim() || path.basename(dirPath));
+      snapshot = undefined;
+      snapshot = await scan();
+      return { dirs: getLedger().listScanDirs() };
+    } finally {
+      busy = false;
+    }
+  });
+
+  app.delete('/api/scan-dirs', async (req, reply) => {
+    const body = req.body;
+    if (!validBody(body, ['dirPath']) || typeof body.dirPath !== 'string' || !body.dirPath.trim()) {
+      return reply.code(400).send({ error: '目录参数无效' });
+    }
+    if (busy) return reply.code(409).send({ error: '操作进行中' });
+    // Remove only the registration, even if the directory has since disappeared.
+    const dir = getLedger().listScanDirs().find(d => d.dirPath === body.dirPath);
+    if (!dir) return reply.code(404).send({ error: '未找到扫描目录' });
+    busy = true;
+    try {
+      getLedger().removeScanDir(dir.dirPath);
+      snapshot = undefined;
+      snapshot = await scan();
+      return { dirs: getLedger().listScanDirs() };
+    } finally {
+      busy = false;
+    }
+  });
 
   function findProject(id: unknown) {
     return snapshot?.projects.find(project => project.projectId === id) ??
@@ -305,7 +377,8 @@ export function createServer(options: ServerOptions = {}) {
   app.post('/api/archive', async (req, reply) => {
     if (!snapshot || !ledger || busy) return reply.code(409).send({ error: '请先完成扫描' });
     const body = req.body;
-    if (!validBody(body, ['itemIds', 'projectId', 'targetDir', 'onConflict', 'writeRedirectStub']) ||
+    if (!validBody(body, ['itemIds', 'projectId', 'targetDir', 'onConflict', 'writeRedirectStub', 'trashSourceAfterVerify']) ||
+        (body.trashSourceAfterVerify !== undefined && typeof body.trashSourceAfterVerify !== 'boolean') ||
         typeof body.projectId !== 'string' || !Array.isArray(body.itemIds) || !body.itemIds.length ||
         (body.onConflict !== undefined && body.onConflict !== 'version' && body.onConflict !== 'skip') ||
         (body.writeRedirectStub !== undefined && typeof body.writeRedirectStub !== 'boolean')) {
@@ -325,12 +398,18 @@ export function createServer(options: ServerOptions = {}) {
       const result = await archiveItems({
         projectId: project.projectId, itemIds: body.itemIds, targetDir,
         onConflict: body.onConflict ?? 'version', writeRedirectStub: body.writeRedirectStub ?? true,
+        trashSourceAfterVerify: body.trashSourceAfterVerify === true,
       }, snapshot.registry, ledger, {
-        allowedArchiveRoots: options.allowedArchiveRoots, allowedRoots: snapshot.allowedRoots,
+        allowedArchiveRoots: options.allowedArchiveRoots, allowedRoots: snapshot.allowedRoots, trashFn: options.trashFn,
       });
       const { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
-        manifestPath, handoffNoticeText } = result;
+        trashedSourceCount, trashFailedCount, manifestPath, handoffNoticeText } = result;
+      if (trashedSourceCount) {
+        trashedBytes += result.trashedBytes;
+        snapshot = await scan().catch(() => undefined);
+      }
       return { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
+        trashedSourceCount, trashFailedCount,
         manifestPath: result.entries.length ? portablePath(manifestPath) : undefined, handoffNoticeText };
     } finally {
       busy = false;
@@ -382,15 +461,11 @@ export function createServer(options: ServerOptions = {}) {
         (body.overrides !== undefined && !validOverrides(body.overrides, index))) {
       return reply.code(400).send({ error: '改名预览参数无效' });
     }
-    const selected = body.sessionIds && new Set(body.sessionIds);
-    const sessions = snapshot.sessions.filter(s => !selected || selected.has(s.sessionId));
-    return previewTemplateRenames(sessions, { template: body.template, overrides: body.overrides })
-      .map(row => ({
-        ...row,
-        willNativeRename: row.willNativeRename ||
-          (row.toolId === 'codex' && !!options.codexRenameFn) ||
-          (row.toolId === 'antigravity' && !!options.antigravityRenameFn),
-      }));
+    const selected = body.sessionIds && new Set(body.sessionIds.map(id => index.get(id)));
+    const sessions = snapshot.sessions.filter(s => !selected || selected.has(s));
+    return previewTemplateRenames(sessions, {
+      ...renameBridges(), template: body.template, overrides: body.overrides,
+    });
   });
 
   app.post('/api/rename/apply', async (req, reply) => {
@@ -403,23 +478,25 @@ export function createServer(options: ServerOptions = {}) {
     const requests = [];
     const seen = new Set<string>();
     for (const item of body.items) {
-      if (!validBody(item, ['sessionId', 'newTitle']) || typeof item.sessionId !== 'string' ||
-          typeof item.newTitle !== 'string' || !item.newTitle.trim() || seen.has(item.sessionId)) {
+      if (!validBody(item, ['toolId', 'sessionId', 'newTitle']) || typeof item.sessionId !== 'string' ||
+          (item.toolId !== undefined && typeof item.toolId !== 'string') ||
+          typeof item.newTitle !== 'string' || !item.newTitle.trim()) {
         return reply.code(400).send({ error: '改名条目无效或重复' });
       }
-      const session = index.get(item.sessionId);
-      if (!session) return reply.code(400).send({ error: '请选择唯一的已扫描会话' });
+      const session = index.get(item.toolId === undefined ? item.sessionId : item.toolId + ':' + item.sessionId);
+      if (!session || seen.has(sessionKey(session)) || session.sessionId !== item.sessionId ||
+          (item.toolId !== undefined && session.toolId !== item.toolId)) {
+        return reply.code(400).send({ error: '请选择唯一的已扫描会话' });
+      }
       const { sessionId, toolId, nativeTitle } = session;
-      seen.add(sessionId);
+      seen.add(sessionKey(session));
       requests.push({ sessionId, toolId, nativeTitle, newTitle: item.newTitle.trim() });
     }
     busy = true;
     try {
-      const result = await applyRenames(requests, ledger, {
-        antigravityRenameFn: options.antigravityRenameFn, codexRenameFn: options.codexRenameFn,
-      });
+      const result = await applyRenames(requests, ledger, renameBridges());
       for (const row of result.results) {
-        const session = index.get(row.sessionId);
+        const session = index.get(sessionKey(row));
         if (!session || row.error !== undefined) continue;
         session.canonicalTitle = row.newTitle;
         session.isLocalAlias = row.isLocalAlias;
@@ -462,9 +539,7 @@ export function createServer(options: ServerOptions = {}) {
       trashedBytes += result.trashedBytes;
       if (result.trashedCount) {
         // A refresh failure must not hide the completed operation or permit stale IDs.
-        snapshot = await scanAllTools({
-          homeDir: options.homeDir, rulesDir: options.rulesDir, rootOverrides: options.rootOverrides, ledger,
-        }).catch(() => undefined);
+        snapshot = await scan().catch(() => undefined);
       }
       return result;
     } finally {
