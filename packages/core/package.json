@@ -11,6 +11,6 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --experimental-strip-types --test test/security.test.ts test/m1.test.ts"
+    "test": "npm run build && node --experimental-strip-types --test test/security.test.ts test/m1.test.ts test/m2.test.ts"
   }
 }

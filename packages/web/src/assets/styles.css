@@ -98,3 +98,14 @@ dialog footer { padding: 18px 0 0; margin-top: 16px }
   .tag { grid-column: 2 / -1 }
   .bar, footer { padding: 12px }
 }
+
+#settings, #history, #archiveResult { padding: 14px 20px; border-bottom: 1px solid var(--line) }
+#history, #archiveResult { margin-top: 16px; background: var(--panel); border-radius: 14px }
+#history summary, #archiveResult summary { padding: 8px 0 }
+.controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center }
+#hint { margin: 6px 0 12px }
+#target, select { font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--line); padding: 9px; border-radius: 8px; max-width: 100% }
+#target { flex: 1; min-width: min(220px, 100%) }
+#notice { white-space: pre-wrap; max-height: 220px; overflow: auto }
+#records { max-height: 45vh; overflow: auto }
+#copy { margin-top: 10px }

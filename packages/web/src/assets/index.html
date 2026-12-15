@@ -23,14 +23,39 @@
     </dl>
     <input id="search" type="search" placeholder="搜索所有项目中的会话、文件或路径" aria-label="全局搜索" disabled>
     <p id="status" role="status"></p>
+    <section id="archiveResult" hidden aria-live="polite">
+      <h2>归档结果</h2>
+      <p id="stats"></p><p class="path" id="manifest"></p>
+      <details><summary>交接通知</summary><pre id="notice"></pre></details>
+      <button id="copy">一键复制告知文本</button>
+    </section>
     <section class="desk">
       <nav aria-label="项目与分类"><h2>项目与分类</h2><div id="projects"></div></nav>
       <article>
         <div class="bar"><h2 id="scope">整理清单</h2><small id="counts"></small></div>
+        <div id="settings" hidden>
+          <div class="controls">
+            <input id="target" aria-label="归档目标目录" placeholder="输入归档目录，如 ~/Archives">
+            <button id="save">保存目录</button>
+          </div>
+          <p id="hint"></p>
+          <div class="controls">
+            <label>同名文件 <select id="conflict"><option value="version">保留新版本</option><option value="skip">跳过</option></select></label>
+            <label><input type="checkbox" id="stub" checked> 在源文件旁写入 .archived.md 指引</label>
+          </div>
+        </div>
         <div id="list"><p>点击「立即扫描」开始整理。</p></div>
-        <footer><span id="selected">已选 0 项</span><button class="primary" id="preview" disabled>生成 Dry-Run 预演</button></footer>
+        <footer><span id="selected">已选 0 项</span>
+          <button id="archive" disabled>归档选中产物（复制+校验）</button>
+          <button class="primary" id="preview" disabled>生成 Dry-Run 预演</button></footer>
       </article>
     </section>
+    <details id="history">
+      <summary>操作账本 / 归档记录</summary>
+      <div class="controls"><button id="ledger">最近 50 条操作</button>
+        <select id="archiveProject" aria-label="查看项目归档记录"></select></div>
+      <div id="records"></div>
+    </details>
     <dialog aria-labelledby="title">
       <h2 id="title">清理预演 · Dry-Run</h2>
       <p id="totals"></p>

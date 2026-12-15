@@ -47,7 +47,9 @@ export interface ArchiveRequest {
   itemIds: string[];
   targetDir: string;
   projectId: string;
-  onConflict: 'version' | 'skip';
+  onConflict?: 'version' | 'skip';
+  writeRedirectStub?: boolean;
+  copyNotificationPrefix?: string;
 }
 
 export interface ArchiveManifestEntry {

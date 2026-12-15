@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, symlink, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -39,7 +39,7 @@ test('authenticated API responses', async t => {
   const overview = await app.inject({ url: '/api/overview', headers });
   assert.equal(overview.statusCode, 200);
   assert.deepEqual(overview.json(), {
-    projectCount: 0, reclaimableBytes: 0, pendingArchives: 0, unnamedSessions: 0,
+    archivedCount: 0, projectCount: 0, reclaimableBytes: 0, pendingArchives: 0, unnamedSessions: 0,
     trashedBytes: 0, actualFreedBytes: 0,
   });
 });
@@ -137,4 +137,77 @@ test('authenticated scan, search, preview and cleanup use server-side IDs', asyn
   assert.equal((await app.inject({ url: '/api/overview', headers })).json().trashedBytes, 5);
   assert.equal(result.trashedBytes, 5);
   assert.equal(result.actualFreedBytes, 0);
+});
+
+test('project target, verified archive, history and rescan', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-archive-web-'));
+  const rulesDir = path.join(homeDir, 'rules');
+  const root = path.join(homeDir, 'workbuddy');
+  const archiveTargetDir = path.join(homeDir, 'exports');
+  const source = path.join(root, 'workspace', 'demo', 'report.md');
+  await mkdir(path.dirname(source), { recursive: true });
+  await writeFile(source, 'report');
+  await mkdir(rulesDir);
+  const rootOverrides: Record<string, string> = {};
+  for (const toolId of ['antigravity', 'codex', 'workbuddy']) {
+    rootOverrides[toolId] = path.join(homeDir, toolId);
+    await mkdir(rootOverrides[toolId], { recursive: true });
+    await writeFile(path.join(rulesDir, toolId + '.json'), JSON.stringify({
+      toolId, displayName: toolId, roots: [rootOverrides[toolId]], lockPatterns: [],
+      rules: [{ pattern: 'workspace/**', riskTier: 'confirm', category: 'artifact', description: 'Report' }],
+    }));
+  }
+  const { app } = createServer({
+    token, homeDir, rulesDir, rootOverrides, allowedArchiveRoots: [homeDir], ledgerDbPath: ':memory:',
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(homeDir, { recursive: true, force: true });
+  });
+  const api = async (url: string, payload?: Record<string, unknown>, status = 200) => {
+    const response = await app.inject({ url, headers, method: payload ? 'POST' : 'GET', payload });
+    assert.equal(response.statusCode, status, response.body);
+    return response.json();
+  };
+  const first = await api('/api/scan', {});
+  const { projectId } = first.projects[0];
+  const target = '/api/projects/' + projectId + '/target';
+  const archive = { projectId, itemIds: [first.items[0].itemId] };
+  assert.equal(first.items[0].unarchivedWarning, true);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/archive', headers: { host }, payload: archive })).statusCode, 401);
+  await api('/api/archive', archive, 400);
+  await api(target, { archiveTargetDir: path.dirname(homeDir) }, 400);
+  await api(target, { archiveTargetDir: path.join(root, 'out') }, 400);
+  const link = path.join(homeDir, 'alias');
+  await symlink(rulesDir, link, 'junction');
+  await api(target, { archiveTargetDir: path.join(link, 'out') }, 400);
+  await api(target, { archiveTargetDir, name: 'Web demo' });
+  await api('/api/archive', { ...archive, itemIds: [source] }, 400);
+  await api('/api/archive', { ...archive, onConflict: 'overwrite' }, 400);
+  const result = await api('/api/archive', archive);
+  assert.equal(result.archivedCount, 1);
+  assert.equal(result.failedCount, 0);
+  assert.match(result.manifestPath, /manifest.json$/);
+  assert.ok(result.handoffNoticeText);
+  assert.equal(await readFile(source, 'utf8'), 'report');
+  assert.equal(await readFile(path.join(archiveTargetDir, 'report.md'), 'utf8'), 'report');
+  assert.match(await readFile(source + '.archived.md', 'utf8'), /report.md/);
+  const manifest = JSON.parse(await readFile(path.join(archiveTargetDir, '.agentbay', 'manifest.json'), 'utf8'));
+  assert.equal(manifest.projectId, projectId);
+  assert.equal(manifest.entries.length, 1);
+  const second = await api('/api/scan', {});
+  assert.equal(second.archivedCount, 1);
+  assert.equal(second.overview.archivedCount, 1);
+  assert.equal(second.projects[0].name, 'Web demo');
+  assert.ok(second.projects[0].archiveTargetDir);
+  assert.equal(second.items[0].unarchivedWarning, false);
+  assert.deepEqual(await api('/api/archives'), { projectIds: [projectId] });
+  const { archives } = await api('/api/archives?projectId=' + projectId);
+  assert.equal(archives.length, 1);
+  assert.equal(archives[0].sha256, manifest.entries[0].sha256);
+  const { entries } = await api('/api/ledger');
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0], { opType: 'archive_copy', status: 'completed',
+    sha256: archives[0].sha256, createdAt: entries[0].createdAt });
+  assert.ok(entries[0].createdAt);
 });

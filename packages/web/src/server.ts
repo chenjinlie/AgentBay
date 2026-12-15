@@ -1,6 +1,7 @@
+import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import {
-  AgentBayLedger, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
+  AgentBayLedger, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
   type DryRunPlan, type ToolId,
 } from '@agentbay/core';
 import { randomBytes } from 'node:crypto';
@@ -14,6 +15,7 @@ interface ServerOptions {
   rulesDir?: string;
   homeDir?: string;
   rootOverrides?: Partial<Record<ToolId, string>>;
+  allowedArchiveRoots?: string[];
   trashFn?: (paths: string[]) => Promise<void>;
 }
 
@@ -87,7 +89,7 @@ export function createServer(options: ServerOptions = {}) {
   function overview() {
     return {
       projectCount: 0, reclaimableBytes: 0, pendingArchives: 0, unnamedSessions: 0,
-      ...snapshot?.overview, trashedBytes, actualFreedBytes: 0,
+      ...snapshot?.overview, archivedCount: ledger?.countArchives() ?? 0, trashedBytes, actualFreedBytes: 0,
     };
   }
 
@@ -106,8 +108,9 @@ export function createServer(options: ServerOptions = {}) {
       return {
         overview: overview(),
         archivedCount: ledger.countArchives(),
-        projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount }) =>
-          ({ projectId, name, itemCount, sizeBytes, sessionCount })),
+        projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir }) =>
+          ({ projectId, name, itemCount, sizeBytes, sessionCount,
+            archiveTargetDir: archiveTargetDir && portablePath(archiveTargetDir) })),
         unclaimed: snapshot.unclaimed.map(displayItem),
         ...searchWorkspace(snapshot, ''),
       };
@@ -120,6 +123,98 @@ export function createServer(options: ServerOptions = {}) {
     const q = req.query.q ?? '';
     if (typeof q !== 'string') return reply.code(400).send({ error: '搜索参数无效' });
     return snapshot ? searchWorkspace(snapshot, q) : { items: [], sessions: [] };
+  });
+
+  function safeTarget(value: unknown) {
+    if (typeof value !== 'string' || !value.trim() || !snapshot) return;
+    try {
+      const target = assertSafeArchiveTargetDir(value.trim(), options.allowedArchiveRoots);
+      for (const root of snapshot.allowedRoots) {
+        const rel = path.relative(root, target);
+        if (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) return;
+      }
+      return target;
+    } catch {
+      return;
+    }
+  }
+
+  function findProject(id: unknown) {
+    return snapshot?.projects.find(project => project.projectId === id) ??
+      (id === 'unclaimed' && snapshot?.unclaimed.length ? {
+        projectId: 'unclaimed', name: '待认领区', itemCount: snapshot.unclaimed.length,
+        sessionCount: 0, sizeBytes: 0, archiveTargetDir: undefined,
+      } : undefined);
+  }
+
+  app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/target', async (req, reply) => {
+    if (!snapshot || !ledger || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const project = findProject(req.params.projectId);
+    if (!project) return reply.code(404).send({ error: '未找到项目' });
+    const body = req.body;
+    if (!validBody(body, ['name', 'archiveTargetDir']) ||
+        (body.name !== undefined && (typeof body.name !== 'string' || !body.name.trim()))) {
+      return reply.code(400).send({ error: '项目参数无效' });
+    }
+    const archiveTargetDir = safeTarget(body.archiveTargetDir);
+    if (!archiveTargetDir) return reply.code(400).send({ error: '请选择允许范围内、工具目录外的普通目录' });
+    const name = body.name?.trim() ?? project.name;
+    const { projectId } = project;
+    const workspacePath = ledger.getProject(projectId)?.workspacePath;
+    ledger.upsertProject({ projectId, name, workspacePath, archiveTargetDir });
+    Object.assign(project, { name, archiveTargetDir });
+    if (!snapshot.projects.includes(project)) snapshot.projects.push(project);
+    return { projectId, name, archiveTargetDir: portablePath(archiveTargetDir) };
+  });
+
+  app.post('/api/archive', async (req, reply) => {
+    if (!snapshot || !ledger || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const body = req.body;
+    if (!validBody(body, ['itemIds', 'projectId', 'targetDir', 'onConflict', 'writeRedirectStub']) ||
+        typeof body.projectId !== 'string' || !Array.isArray(body.itemIds) || !body.itemIds.length ||
+        (body.onConflict !== undefined && body.onConflict !== 'version' && body.onConflict !== 'skip') ||
+        (body.writeRedirectStub !== undefined && typeof body.writeRedirectStub !== 'boolean')) {
+      return reply.code(400).send({ error: '归档参数无效' });
+    }
+    const project = findProject(body.projectId);
+    if (!project || !body.itemIds.every(id => {
+      const item = typeof id === 'string' && snapshot?.registry.getById(id);
+      return item && (item.projectIds ?? [item.projectId ?? 'unclaimed'])
+        .some(projectId => projectId === project.projectId || projectId === 'unclaimed');
+    })) return reply.code(400).send({ error: '请使用当前项目的扫描条目' });
+    const targetDir = safeTarget(body.targetDir === undefined ? project.archiveTargetDir : body.targetDir);
+    if (!targetDir) return reply.code(400).send({ error: '请先设置有效归档目录' });
+    busy = true;
+    pending = undefined;
+    try {
+      const result = await archiveItems({
+        projectId: project.projectId, itemIds: body.itemIds, targetDir,
+        onConflict: body.onConflict ?? 'version', writeRedirectStub: body.writeRedirectStub ?? true,
+      }, snapshot.registry, ledger, {
+        allowedArchiveRoots: options.allowedArchiveRoots, allowedRoots: snapshot.allowedRoots,
+      });
+      const { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
+        manifestPath, handoffNoticeText } = result;
+      return { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
+        manifestPath: result.entries.length ? portablePath(manifestPath) : undefined, handoffNoticeText };
+    } finally {
+      busy = false;
+    }
+  });
+
+  app.get<{ Querystring: { projectId?: string } }>('/api/archives', async (req, reply) => {
+    ledger ??= new AgentBayLedger(options.ledgerDbPath);
+    const { projectId } = req.query;
+    if (projectId === undefined) return { projectIds: ledger.listAuthorizedProjects() };
+    if (typeof projectId !== 'string' || !projectId.trim()) return reply.code(400).send({ error: '项目无效' });
+    return { archives: ledger.listProjectArchives(projectId).map(({ archivedPath, archivedAt, toolId, sha256 }) =>
+      ({ archivedPath: portablePath(archivedPath), archivedAt, toolId, sha256 })) };
+  });
+
+  app.get('/api/ledger', async () => {
+    ledger ??= new AgentBayLedger(options.ledgerDbPath);
+    return { entries: ledger.listLedgerEntries(50).map(({ status, opType, sha256, createdAt }) =>
+      ({ status, opType, sha256, createdAt })) };
   });
 
   app.post('/api/dry-run', async (req, reply) => {

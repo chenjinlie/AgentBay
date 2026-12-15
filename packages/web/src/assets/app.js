@@ -37,6 +37,15 @@ function updateSelection() {
   let total = 0;
   for (const item of selected.values()) total += item.sizeBytes;
   byId('selected').textContent = '已选 ' + selected.size + ' 项 · ' + bytes(total);
+  const project = currentProject();
+  const saved = project?.archiveTargetDir;
+  const changed = byId('target').value.trim() !== (saved || '');
+  byId('settings').hidden = !project;
+  byId('settings').inert = busy;
+  byId('hint').textContent = changed ? '请保存目录后再归档。' :
+    saved ? '归档保留源文件，复制完成后校验 SHA-256。' : '尚未设置归档目录，请先输入并保存。';
+  byId('archive').disabled = busy || !saved || changed || !selected.size;
+  byId('archive').title = project ? '' : '请先选择具体项目或待认领区';
   byId('preview').disabled = busy || !selected.size;
 }
 
@@ -119,7 +128,13 @@ function renderList(sessions, items, offset = 0, paging = false) {
   byId('list').replaceChildren(fragment);
 }
 
+function currentProject() {
+  if (!snapshot || query.value.trim()) return;
+  return snapshot.projects.find(p => p.projectId === scope);
+}
+
 function showScope() {
+  byId('target').value = currentProject()?.archiveTargetDir || '';
   const { projects, sessions, items } = snapshot;
   const choices = [['all', '全部项目'], ...projects.filter(p => p.projectId !== 'unclaimed')
     .map(p => [p.projectId, p.name]), ['unclaimed', '待认领区'], ['cache', '全局纯缓存']];
@@ -164,7 +179,10 @@ async function scan(message = '') {
     byId('trashed').textContent = bytes(o.trashedBytes);
     byId('freed').textContent = bytes(o.actualFreedBytes);
     query.value = '';
-    scope = 'all';
+    if (snapshot.unclaimed.length && !snapshot.projects.some(p => p.projectId === 'unclaimed')) {
+      snapshot.projects.push({ projectId: 'unclaimed', name: '待认领区' });
+    }
+    if (!snapshot.projects.some(p => p.projectId === scope)) scope = 'all';
     showScope();
     byId('status').textContent = message;
   } catch (error) {
@@ -254,3 +272,101 @@ byId('confirm').onclick = async () => {
   }
   await scan(message);
 };
+
+byId('target').oninput = updateSelection;
+byId('save').onclick = async () => {
+  const project = currentProject();
+  if (!project || busy) return;
+  setBusy(true);
+  try {
+    const saved = await request('projects/' + encodeURIComponent(project.projectId) + '/target', {
+      archiveTargetDir: byId('target').value.trim()
+    });
+    Object.assign(project, saved);
+    byId('target').value = saved.archiveTargetDir;
+    byId('status').textContent = '已保存归档目录。';
+  } catch (error) {
+    byId('status').textContent = error.message;
+  } finally {
+    setBusy(false);
+  }
+};
+
+byId('archive').onclick = async () => {
+  const project = currentProject();
+  if (!project || busy) return;
+  setBusy(true);
+  byId('archiveResult').hidden = true;
+  byId('status').textContent = '正在复制并校验…';
+  try {
+    const result = await request('archive', {
+      itemIds: [...selected.keys()], projectId: project.projectId,
+      onConflict: byId('conflict').value, writeRedirectStub: byId('stub').checked
+    });
+    byId('stats').textContent = '已归档 ' + result.archivedCount + ' · 跳过重复 ' + result.skippedDedupeCount +
+      ' · 跳过冲突 ' + result.skippedConflictCount + ' · 新版本 ' + result.versionedCount + ' · 失败 ' + result.failedCount;
+    byId('manifest').textContent = result.manifestPath || '本次未生成清单';
+    byId('notice').textContent = result.handoffNoticeText;
+    byId('copy').disabled = !result.handoffNoticeText;
+    byId('archiveResult').hidden = false;
+    if (byId('history').open) loadHistory();
+    await scan('归档操作完成。');
+  } catch (error) {
+    byId('status').textContent = '未能确认归档结果。' + error.message;
+    setBusy(false);
+  }
+};
+
+byId('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(byId('notice').textContent);
+    byId('status').textContent = '已复制交接通知。';
+  } catch {
+    byId('notice').parentElement.open = true;
+    byId('status').textContent = '剪贴板不可用，请手动复制交接通知。';
+  }
+};
+
+function projectOption(name, id) {
+  const option = element('option', name);
+  option.value = id;
+  return option;
+}
+
+const operationNames = { archive_copy: '复制归档', trash_clean: '移入回收站', rename: '重命名' };
+const statusNames = { pending: '待完成', failed: '失败', skipped: '已跳过', completed: '已完成' };
+let historyRevision = 0;
+async function loadHistory(projectId = '') {
+  const version = ++historyRevision;
+  const records = byId('records');
+  records.replaceChildren(element('p', '读取中…'));
+  try {
+    let rows;
+    if (projectId) {
+      const data = await request('archives?projectId=' + encodeURIComponent(projectId));
+      rows = data.archives.reverse();
+    } else {
+      const [{ entries }, { projectIds }] = await Promise.all([request('ledger'), request('archives')]);
+      if (version !== historyRevision) return;
+      byId('archiveProject').replaceChildren(projectOption('按项目查看归档记录', ''), ...projectIds.map(id =>
+        projectOption(snapshot?.projects.find(p => p.projectId === id)?.name || id, id)));
+      rows = entries;
+    }
+    if (version !== historyRevision) return;
+    records.replaceChildren(...rows.map(entry => {
+      const row = element('div', '', 'detail');
+      const date = new Date(entry.createdAt || entry.archivedAt).toLocaleString();
+      row.append(element('strong', date + ' · ' + (projectId ? entry.toolId : operationNames[entry.opType] + ' · ' + statusNames[entry.status])));
+      if (projectId) row.append(element('span', entry.archivedPath, 'path'));
+      if (entry.sha256) row.append(element('span', 'SHA-256 ' + entry.sha256, 'path'));
+      return row;
+    }));
+    if (!rows.length) records.append(element('p', '暂无记录。'));
+  } catch (error) {
+    if (version === historyRevision) records.replaceChildren(element('p', error.message));
+  }
+}
+
+byId('history').ontoggle = () => { if (byId('history').open) loadHistory(); };
+byId('ledger').onclick = () => loadHistory();
+byId('archiveProject').onchange = event => loadHistory(event.target.value);

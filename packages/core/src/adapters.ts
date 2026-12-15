@@ -3,7 +3,7 @@ import { lstat, open, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentBayLedger } from './ledger.js';
 import { classifyRelativePath, loadToolRules, type ToolRuleFile } from './rules.js';
-import { rejectSymlinkOrJunction } from './security.js';
+import { isRedirectStub, rejectSymlinkOrJunction } from './security.js';
 import type { ScanItem, SessionRecord, ToolAdapter, ToolId } from './types.js';
 
 type LockCheck = (item: ScanItem) => Promise<boolean>;
@@ -83,7 +83,9 @@ async function summarize(dir: string, needsArchive?: ArchiveCheck): Promise<Entr
         else if (entry.isDirectory()) {
           pending.push(file);
           hash.update(file + '\0');
-        } else if (entry.isFile()) files.push(file);
+        } else if (entry.isFile()) {
+          if (!await isRedirectStub(file)) files.push(file);
+        }
         else incomplete = true;
       }
     }
@@ -116,6 +118,7 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
       const name = batch[j].name;
       const file = path.join(dir, name);
       if (info?.isFile()) {
+        if (await isRedirectStub(file)) continue;
         yield { file, size: info.size, mtime: info.mtimeMs };
       } else if (info?.isDirectory()) {
         const rel = path.relative(root, file).split(path.sep).join('/');
@@ -362,7 +365,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   const allowedRoots = new Set<string>();
   const sessions: SessionRecord[] = [];
   const projects = new Map<string, {
-    projectId: string; name: string; itemCount: number; sizeBytes: number; sessionCount: number;
+    projectId: string; name: string; workspacePath?: string; archiveTargetDir?: string; itemCount: number; sizeBytes: number; sessionCount: number;
   }>();
   const files = await loadToolRules(options.rulesDir ?? defaultRules, options.homeDir);
   for (const ruleFile of files) {
@@ -377,7 +380,26 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     }
   }
   const items = registry.listAll();
+  const overrides = new Map<string, string>();
+  for (const mapping of options.ledger?.listProjects() ?? []) {
+    const { projectId, name, workspacePath, archiveTargetDir } = mapping;
+    if (workspacePath) {
+      const inferred = projectKey(workspacePath);
+      overrides.set(inferred, projectId);
+      if (inferred !== projectId) projects.delete(inferred);
+    }
+    projects.set(projectId, { projectId, name, workspacePath, archiveTargetDir, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
+  }
+  if (overrides.size) {
+    const remap = (ids: string[]) => [...new Set(ids.map(id => overrides.get(id) ?? id))];
+    for (const session of sessions) session.projectIds = remap(session.projectIds);
+    for (const item of items) {
+      item.projectIds = remap(item.projectIds ?? []);
+      item.projectId = item.projectIds[0];
+    }
+  }
   const overview = {
+    archivedCount: options.ledger?.countArchives() ?? 0,
     projectCount: projects.size, reclaimableBytes: 0, pendingArchives: 0,
     unnamedSessions: sessions.filter(s => !s.nativeTitle && !s.isLocalAlias).length, trashedBytes: 0, actualFreedBytes: 0,
   };

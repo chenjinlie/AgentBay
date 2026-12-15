@@ -15,3 +15,14 @@ export function listArchives(ledger: Reader, projectId?: string) {
 export function lookupFile(ledger: Reader, projectId: string, query: string) {
   return ledger.lookupArchivedFile(projectId, query);
 }
+
+export function rebuildProjectIndex(
+  ledger: Pick<AgentBayLedger, 'rebuildArchiveIndexFromManifests'>,
+  manifestDirs: string[],
+): number {
+  if (!Array.isArray(manifestDirs) || !manifestDirs.length ||
+      manifestDirs.some(dir => typeof dir !== 'string' || !dir.trim())) {
+    throw new Error('Explicit non-empty manifestDirs required');
+  }
+  return ledger.rebuildArchiveIndexFromManifests(manifestDirs);
+}

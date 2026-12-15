@@ -1,4 +1,4 @@
-import { lstat } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 
 export function assertPathWithinAllowedRoots(targetPath: string, allowedRoots: string[]): string {
@@ -22,5 +22,19 @@ export async function rejectSymlinkOrJunction(targetPath: string): Promise<void>
     if ((await lstat(current)).isSymbolicLink()) {
       throw new Error('Symbolic link or junction rejected: ' + current);
     }
+  }
+}
+
+export async function isRedirectStub(file: string): Promise<boolean> {
+  if (!file.endsWith('.archived.md')) return false;
+  const marker = '<!-- AgentBay archive -->';
+  const handle = await open(file, 'r').catch(() => undefined);
+  if (!handle) return false;
+  try {
+    const buffer = Buffer.alloc(marker.length);
+    await handle.read(buffer);
+    return buffer.toString() === marker;
+  } finally {
+    await handle.close();
   }
 }
