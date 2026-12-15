@@ -12,7 +12,11 @@ export interface ScanItem {
   itemId: string;
   toolId: ToolId;
   path: string;
+  displayPath?: string;
+  projectIds?: string[];
   sizeBytes: number;
+  fileCount?: number;
+  isDirectoryGroup?: boolean;
   riskTier: RiskTier;
   category: string;
   projectId?: string;
@@ -73,7 +77,7 @@ export interface DryRunPlan {
   createdAt: string;
   items: Array<{
     itemId: string;
-    action: 'archive_copy' | 'trash_clean';
+    action: 'archive_copy' | 'trash_clean' | 'skip' | 'reject';
     riskTier: RiskTier;
     reason: string;
     sizeBytes: number;

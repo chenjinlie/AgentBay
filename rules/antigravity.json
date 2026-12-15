@@ -1,0 +1,90 @@
+{
+  "toolId": "antigravity",
+  "displayName": "Antigravity",
+  "roots": [
+    "~/.gemini/antigravity"
+  ],
+  "lockPatterns": [
+    "presence/*.lock"
+  ],
+  "rules": [
+    {
+      "pattern": "cache/**",
+      "riskTier": "safe",
+      "category": "cache",
+      "description": "Rebuildable runtime caches."
+    },
+    {
+      "pattern": "log/**",
+      "riskTier": "safe",
+      "category": "logs",
+      "description": "Diagnostic and CLI logs."
+    },
+    {
+      "pattern": "crashes/**",
+      "riskTier": "safe",
+      "category": "crashes",
+      "description": "Crash dump artifacts."
+    },
+    {
+      "pattern": "brain/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Conversation artifacts, scratch files, and transcripts."
+    },
+    {
+      "pattern": "conversations/**",
+      "riskTier": "history",
+      "category": "sessions",
+      "description": "Serialized conversation records."
+    },
+    {
+      "pattern": "daemon/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "Core language server daemon state; never delete."
+    },
+    {
+      "pattern": "bin/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "Managed binaries; never delete."
+    },
+    {
+      "pattern": "lib/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "Runtime libraries; never delete."
+    },
+    {
+      "pattern": "mcp/**",
+      "riskTier": "protected",
+      "category": "config",
+      "description": "MCP server schemas and configurations; never delete."
+    },
+    {
+      "pattern": "builtin/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "Built-in skills and system assets; never delete."
+    },
+    {
+      "pattern": "plugin_data/**",
+      "riskTier": "protected",
+      "category": "plugins",
+      "description": "Installed plugin data; never delete."
+    },
+    {
+      "pattern": "antigravity_state.pbtxt",
+      "riskTier": "protected",
+      "category": "state",
+      "description": "Core Antigravity state file; never delete."
+    },
+    {
+      "pattern": "installation_id",
+      "riskTier": "protected",
+      "category": "identity",
+      "description": "Installation identifier; never delete."
+    }
+  ]
+}

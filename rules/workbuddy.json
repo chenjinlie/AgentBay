@@ -1,0 +1,259 @@
+{
+  "toolId": "workbuddy",
+  "displayName": "WorkBuddy",
+  "roots": [
+    "~/.workbuddy"
+  ],
+  "lockPatterns": [
+    "workbuddy.db-wal",
+    "workbuddy.db-shm"
+  ],
+  "rules": [
+    {
+      "pattern": "cache/**",
+      "riskTier": "safe",
+      "category": "cache",
+      "description": "Rebuildable WorkBuddy cache."
+    },
+    {
+      "pattern": "logs/**",
+      "riskTier": "safe",
+      "category": "logs",
+      "description": "Application diagnostic logs."
+    },
+    {
+      "pattern": "tmp/**",
+      "riskTier": "safe",
+      "category": "temp",
+      "description": "Temporary scratch directory."
+    },
+    {
+      "pattern": "traces/**",
+      "riskTier": "safe",
+      "category": "logs",
+      "description": "Execution traces."
+    },
+    {
+      "pattern": "diagnostics/**",
+      "riskTier": "safe",
+      "category": "logs",
+      "description": "Diagnostic snapshots."
+    },
+    {
+      "pattern": "shell-snapshots/**",
+      "riskTier": "safe",
+      "category": "cache",
+      "description": "Shell snapshot caches."
+    },
+    {
+      "pattern": "file-tree-manifests/**",
+      "riskTier": "safe",
+      "category": "cache",
+      "description": "Cached file-tree manifests."
+    },
+    {
+      "pattern": "product-snapshots/**",
+      "riskTier": "safe",
+      "category": "cache",
+      "description": "Cached product snapshots."
+    },
+    {
+      "pattern": "editor-sdk-static-cache/**",
+      "riskTier": "safe",
+      "category": "cache",
+      "description": "Static editor SDK cache."
+    },
+    {
+      "pattern": "knowledge-upload-tmp/**",
+      "riskTier": "safe",
+      "category": "temp",
+      "description": "Temporary upload staging directory."
+    },
+    {
+      "pattern": "usage-archive/**",
+      "riskTier": "safe",
+      "category": "logs",
+      "description": "Archived telemetry usage summaries."
+    },
+    {
+      "pattern": "backup/**",
+      "riskTier": "confirm",
+      "category": "backup",
+      "description": "Manual/system backup directory; require confirmation."
+    },
+    {
+      "pattern": "automation-backups/**",
+      "riskTier": "confirm",
+      "category": "backup",
+      "description": "Automation backup snapshots; require confirmation."
+    },
+    {
+      "pattern": "skill-backups/**",
+      "riskTier": "confirm",
+      "category": "backup",
+      "description": "Skill backup snapshots; require confirmation."
+    },
+    {
+      "pattern": "editor-sdk-backup/**",
+      "riskTier": "confirm",
+      "category": "backup",
+      "description": "Editor SDK backups; require confirmation."
+    },
+    {
+      "pattern": "*.bak*",
+      "riskTier": "confirm",
+      "category": "backup",
+      "description": "Configuration backup files; require confirmation."
+    },
+    {
+      "pattern": "sessions/**",
+      "riskTier": "history",
+      "category": "sessions",
+      "description": "WorkBuddy session histories."
+    },
+    {
+      "pattern": "projects/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Per-project workspace histories."
+    },
+    {
+      "pattern": "plans/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Generated plans; check archive before cleaning."
+    },
+    {
+      "pattern": "artifact-index/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Artifact index metadata."
+    },
+    {
+      "pattern": "blobs/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Shared content blobs; never clean blindly without reference check."
+    },
+    {
+      "pattern": "file-history/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Historical file snapshots."
+    },
+    {
+      "pattern": "clipboard-images/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Pasted clipboard images."
+    },
+    {
+      "pattern": "workspace/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Generated workspace artifacts."
+    },
+    {
+      "pattern": "auth/**",
+      "riskTier": "protected",
+      "category": "credentials",
+      "description": "Authentication data; strictly protected."
+    },
+    {
+      "pattern": "security/**",
+      "riskTier": "protected",
+      "category": "credentials",
+      "description": "Security store; strictly protected."
+    },
+    {
+      "pattern": "keyblob",
+      "riskTier": "protected",
+      "category": "credentials",
+      "description": "Encrypted key blob; strictly protected."
+    },
+    {
+      "pattern": "binaries/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "Managed binaries; strictly protected."
+    },
+    {
+      "pattern": "native-runtimes/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "Native runtime engines; strictly protected."
+    },
+    {
+      "pattern": "cli-env/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "CLI environment; strictly protected."
+    },
+    {
+      "pattern": "wb-env/**",
+      "riskTier": "protected",
+      "category": "runtime",
+      "description": "WorkBuddy environment; strictly protected."
+    },
+    {
+      "pattern": "plugins/**",
+      "riskTier": "protected",
+      "category": "plugins",
+      "description": "Installed plugins; strictly protected."
+    },
+    {
+      "pattern": "skills/**",
+      "riskTier": "protected",
+      "category": "skills",
+      "description": "Installed skills; strictly protected."
+    },
+    {
+      "pattern": "memory/**",
+      "riskTier": "protected",
+      "category": "memory",
+      "description": "Persisted agent memory; strictly protected."
+    },
+    {
+      "pattern": "settings.json",
+      "riskTier": "protected",
+      "category": "config",
+      "description": "User settings; strictly protected."
+    },
+    {
+      "pattern": "mcp.json",
+      "riskTier": "protected",
+      "category": "config",
+      "description": "MCP configuration; strictly protected."
+    },
+    {
+      "pattern": "workbuddy.db*",
+      "riskTier": "protected",
+      "category": "state-db",
+      "description": "Live WorkBuddy SQLite database; strictly protected."
+    },
+    {
+      "pattern": "SOUL.md",
+      "riskTier": "protected",
+      "category": "identity",
+      "description": "Core persona prompt; strictly protected."
+    },
+    {
+      "pattern": "USER.md",
+      "riskTier": "protected",
+      "category": "identity",
+      "description": "User profile; strictly protected."
+    },
+    {
+      "pattern": "IDENTITY.md",
+      "riskTier": "protected",
+      "category": "identity",
+      "description": "Agent identity; strictly protected."
+    },
+    {
+      "pattern": "MEMORY.md",
+      "riskTier": "protected",
+      "category": "memory",
+      "description": "Core long-term memory; strictly protected."
+    }
+  ]
+}

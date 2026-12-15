@@ -1,0 +1,139 @@
+{
+  "toolId": "codex",
+  "displayName": "Codex",
+  "roots": [
+    "~/.codex"
+  ],
+  "lockPatterns": [
+    "thread-writer-locks/*",
+    "project-metadata-locks/*"
+  ],
+  "rules": [
+    {
+      "pattern": "cache/**",
+      "riskTier": "safe",
+      "category": "cache",
+      "description": "Rebuildable Codex caches."
+    },
+    {
+      "pattern": "tmp/**",
+      "riskTier": "safe",
+      "category": "temp",
+      "description": "Temporary scratch directory."
+    },
+    {
+      "pattern": ".tmp/**",
+      "riskTier": "safe",
+      "category": "temp",
+      "description": "Hidden temporary staging files."
+    },
+    {
+      "pattern": "..codex-global-state.json.bak.tmp-*",
+      "riskTier": "safe",
+      "category": "temp",
+      "description": "Orphaned temporary backup fragments."
+    },
+    {
+      "pattern": "backups_state/**",
+      "riskTier": "confirm",
+      "category": "backup",
+      "description": "Backup state snapshots; require manual confirmation."
+    },
+    {
+      "pattern": "*.bak",
+      "riskTier": "confirm",
+      "category": "backup",
+      "description": "Backup files; require manual confirmation."
+    },
+    {
+      "pattern": "archived_sessions/**",
+      "riskTier": "history",
+      "category": "sessions",
+      "description": "Archived Codex session histories."
+    },
+    {
+      "pattern": "sessions/**",
+      "riskTier": "history",
+      "category": "sessions",
+      "description": "Codex rollout session transcripts."
+    },
+    {
+      "pattern": "attachments/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Session attachments; check archive before cleaning."
+    },
+    {
+      "pattern": "plans/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Generated implementation plans; check archive before cleaning."
+    },
+    {
+      "pattern": "generated_images/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Generated image outputs; check archive before cleaning."
+    },
+    {
+      "pattern": "visualizations/**",
+      "riskTier": "history",
+      "category": "artifacts",
+      "description": "Generated visualization outputs; check archive before cleaning."
+    },
+    {
+      "pattern": ".sandbox-secrets/**",
+      "riskTier": "protected",
+      "category": "credentials",
+      "description": "Sandbox secrets and tokens; strictly protected."
+    },
+    {
+      "pattern": "agents/**",
+      "riskTier": "protected",
+      "category": "config",
+      "description": "Agent definitions; strictly protected."
+    },
+    {
+      "pattern": "skills/**",
+      "riskTier": "protected",
+      "category": "skills",
+      "description": "Installed skills; strictly protected."
+    },
+    {
+      "pattern": "plugins/**",
+      "riskTier": "protected",
+      "category": "plugins",
+      "description": "Installed plugins; strictly protected."
+    },
+    {
+      "pattern": "rules/**",
+      "riskTier": "protected",
+      "category": "config",
+      "description": "Sandbox and policy rules; strictly protected."
+    },
+    {
+      "pattern": "memories/**",
+      "riskTier": "protected",
+      "category": "memory",
+      "description": "Persisted agent memories; strictly protected."
+    },
+    {
+      "pattern": "memories_v2/**",
+      "riskTier": "protected",
+      "category": "memory",
+      "description": "Persisted agent memories v2; strictly protected."
+    },
+    {
+      "pattern": ".codex-global-state.sqlite*",
+      "riskTier": "protected",
+      "category": "state-db",
+      "description": "Live Codex SQLite state database; strictly protected."
+    },
+    {
+      "pattern": ".codex-global-state.json",
+      "riskTier": "protected",
+      "category": "state",
+      "description": "Codex global state configuration; strictly protected."
+    }
+  ]
+}

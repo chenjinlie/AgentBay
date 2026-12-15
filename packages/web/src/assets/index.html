@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>AgentBay · 工程整理台</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1><span class="mark" aria-hidden="true"></span>AgentBay <small>工程整理台</small></h1>
+        <p id="summary">扫描本机工具目录，查看项目与可清理文件。</p>
+      </div>
+      <button id="scan" class="primary">立即扫描</button>
+    </header>
+    <dl>
+      <div><dt>已归档</dt><dd id="archived">—</dd></div>
+      <div><dt>已移入回收站</dt><dd id="trashed">—</dd><small>本次服务运行期间</small></div>
+      <div><dt>实际释放</dt><dd id="freed">—</dd><small>需清空系统回收站</small></div>
+    </dl>
+    <input id="search" type="search" placeholder="搜索所有项目中的会话、文件或路径" aria-label="全局搜索" disabled>
+    <p id="status" role="status"></p>
+    <section class="desk">
+      <nav aria-label="项目与分类"><h2>项目与分类</h2><div id="projects"></div></nav>
+      <article>
+        <div class="bar"><h2 id="scope">整理清单</h2><small id="counts"></small></div>
+        <div id="list"><p>点击「立即扫描」开始整理。</p></div>
+        <footer><span id="selected">已选 0 项</span><button class="primary" id="preview" disabled>生成 Dry-Run 预演</button></footer>
+      </article>
+    </section>
+    <dialog aria-labelledby="title">
+      <h2 id="title">清理预演 · Dry-Run</h2>
+      <p id="totals"></p>
+      <div id="details"></div>
+      <p>移入回收站后仍占用磁盘空间。请核对路径，尤其是待确认文件。</p>
+      <footer><button id="cancel">取消</button><button class="primary" id="confirm">确认移入回收站</button></footer>
+    </dialog>
+  </main>
+</body>
+</html>

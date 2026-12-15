@@ -26,6 +26,7 @@ export class AgentBayLedger {
         archived_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS archives_by_project ON archive_manifests(project_id);
+      CREATE INDEX IF NOT EXISTS archives_by_source ON archive_manifests(tool_id, original_path);
       CREATE TABLE IF NOT EXISTS operation_ledger (
         id TEXT PRIMARY KEY NOT NULL,
         op_type TEXT NOT NULL,
@@ -84,6 +85,17 @@ export class AgentBayLedger {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(entry.id, entry.opType, entry.itemId ?? null, entry.sourcePath,
       entry.targetPath ?? null, entry.sha256 ?? null, entry.status, entry.error ?? null, entry.createdAt);
+  }
+
+  countArchives(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS total FROM archive_manifests').get();
+    return Number(row?.total ?? 0);
+  }
+
+  hasArchive(toolId: ArchiveManifestEntry['toolId'], originalPath: string): boolean {
+    return !!this.db.prepare(
+      'SELECT 1 FROM archive_manifests WHERE tool_id = ? AND original_path = ? LIMIT 1'
+    ).get(toolId, originalPath);
   }
 
   close(): void {

@@ -5,9 +5,12 @@
   "type": "module",
   "exports": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "dependencies": {
+    "trash": "^9.0.0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --experimental-strip-types --test test/security.test.ts"
+    "test": "npm run build && node --experimental-strip-types --test test/security.test.ts test/m1.test.ts"
   }
 }
