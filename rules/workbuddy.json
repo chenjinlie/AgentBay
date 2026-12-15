@@ -125,9 +125,15 @@
     },
     {
       "pattern": "artifact-index/**",
-      "riskTier": "history",
-      "category": "artifacts",
-      "description": "Artifact index metadata."
+      "riskTier": "protected",
+      "category": "state",
+      "description": "WorkBuddy per-session artifact indexes."
+    },
+    {
+      "pattern": "changes-index/**",
+      "riskTier": "protected",
+      "category": "state",
+      "description": "WorkBuddy change indexes."
     },
     {
       "pattern": "blobs/**",

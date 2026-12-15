@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, symlink, rm, writeFile } fr
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { createServer } from '../dist/server.js';
 
 const host = '127.0.0.1:4318';
@@ -150,6 +151,83 @@ test('item IDs allow text and directory previews, open and reveal while protecti
   assert.equal((await app.inject({ url: file + '/preview', headers })).statusCode, 403);
   assert.equal((await open(file, {})).statusCode, 403);
   assert.deepEqual(calls, [[source, false], [source, true]]);
+});
+
+test('WorkBuddy indexed files support preview, open, archive and cleanup by ID while the index stays protected', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-wb-'));
+  const sessionId = 'baf3788b-2029-454e-b04e-4952cba82650';
+  const indexDir = path.join(homeDir, '.workbuddy', 'artifact-index');
+  const project = path.join(homeDir, 'notes');
+  const targetDir = path.join(homeDir, 'exports');
+  const report = path.join(project, '报告 draft.md');
+  const script = path.join(project, 'main.py');
+  const opened: string[] = [];
+  const trashed: string[] = [];
+  const { app } = createServer({
+    token, homeDir, ledgerDbPath: ':memory:', allowedArchiveRoots: [homeDir],
+    openFileFn: async file => { opened.push(file); },
+    trashFn: async files => { trashed.push(...files); },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(homeDir, { recursive: true, force: true });
+  });
+  await mkdir(indexDir, { recursive: true });
+  await mkdir(project);
+  await writeFile(report, 'draft');
+  await writeFile(script, 'print(42)');
+  await writeFile(path.join(indexDir, sessionId + '.json'), JSON.stringify({
+    artifacts: [{ uri: pathToFileURL(report).href }, { uri: 'file-changes://' + encodeURIComponent(script) }],
+  }));
+  const api = async (url: string, payload?: Record<string, unknown>, status = 200) => {
+    const response = await app.inject({ url, headers, method: payload ? 'POST' : 'GET', payload });
+    assert.equal(response.statusCode, status, response.body);
+    return response.json();
+  };
+
+  const { sessions, items } = await api('/api/scan', {});
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].toolId, 'workbuddy');
+  assert.equal(sessions[0].sessionId, sessionId);
+  const docs = items.filter((item: { sessionId?: string }) => item.sessionId === sessionId);
+  assert.equal(docs.length, 2);
+  for (const [file, content] of [[report, 'draft'], [script, 'print(42)']]) {
+    const doc = docs.find((item: { displayPath: string }) => item.displayPath === 'notes/' + path.basename(file));
+    assert.ok(doc, path.basename(file));
+    assert.equal(doc.toolId, 'workbuddy');
+    assert.equal(doc.category, 'artifacts');
+    assert.equal(doc.isWorkspaceFile, true);
+    assert.equal(doc.path, undefined);
+    const url = '/api/items/' + encodeURIComponent(doc.itemId);
+    assert.equal((await api(url + '/preview')).content, content);
+    assert.deepEqual(await api(url + '/open', {}), { ok: true });
+  }
+  assert.deepEqual(opened, [report, script]);
+  const index = items.find((item: { displayPath: string }) => item.displayPath === 'artifact-index');
+  assert.equal(index.riskTier, 'protected');
+  await api('/api/items/' + index.itemId + '/preview', undefined, 403);
+  const itemIds = docs.map((item: { itemId: string }) => item.itemId);
+  const saved = await api('/api/archive', { projectId: docs[0].projectId, itemIds, targetDir, writeRedirectStub: false });
+  assert.equal(saved.archivedCount, 2);
+  assert.equal(await readFile(path.join(targetDir, path.basename(report)), 'utf8'), 'draft');
+  const plan = await api('/api/dry-run', { itemIds: [...itemIds, index.itemId] });
+  assert.equal(plan.items.at(-1).action, 'reject');
+  assert.equal((await api('/api/clean', { planId: plan.planId })).trashedCount, 2);
+  assert.deepEqual(trashed.sort(), [report, script].sort());
+
+  // The trash spy leaves the files in place. Registering their folder must not duplicate them.
+  const { dirs } = await api('/api/scan-dirs', { dirPath: project });
+  assert.equal(dirs.length, 1);
+  const registered = await api('/api/scan', {});
+  assert.deepEqual(registered.sessions[0].projectIds, [registered.projects[0].projectId]);
+  assert.equal(registered.projects[0].sessionCount, 1);
+  for (const file of [report, script]) {
+    const matches = registered.items.filter((item: { displayPath: string }) =>
+      path.basename(item.displayPath) === path.basename(file));
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].toolId, 'workbuddy');
+    assert.equal(matches[0].sessionId, sessionId);
+  }
 });
 
 test('authenticated scan, search, preview and cleanup use server-side IDs', async t => {

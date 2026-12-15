@@ -149,7 +149,8 @@ function fileGroup(item) {
 const isOutput = i => fileGroup(i) === 'doc';
 
 function isDocument(item) {
-  if (item.toolId === 'workspace') return true;
+  // External files can have names like tasks/report.md or extensions unknown to fileGroup.
+  if (item.toolId === 'workspace' || item.isWorkspaceFile) return true;
   if (backup(item) || /^(state|cache|logs?|telemetry|database|config|settings|sessions|crashes|temp|runtime|plugins|identity)$/i.test(item.category)) return false;
   if (/(^|\/)(\.system_generated|browser_sandbox|\.user_uploaded|file-history|blobs|node_modules|changes-detail|changes-index|artifact-index|tasks|conversations|archived_sessions|presence|modify_backup|__workbuddy_cli_[^/]*)(\/|$)/i.test(item.displayPath)) return false;
   if (/(^|\/)workspace\/sessions(\/|$)/i.test(item.displayPath) && !isOutput(item)) return false;
@@ -177,7 +178,10 @@ function indexData(snapshot) {
     if (session) session.docs.push(item);
     for (const id of item.projectIds) projects.get(id)?.docs.push(item);
   }
-  if (scope && !(mode === 'projects' ? projects : sessions).has(scope)) scope = '';
+  if (mode === 'sessions' && scope) {
+    const current = sessions.get(scope);
+    if (!current || !visibleSession(current)) scope = '';
+  } else if (mode === 'projects' && !projects.has(scope)) scope = '';
 }
 
 async function scan() {

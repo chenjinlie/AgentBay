@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { lstat, open, readdir } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { detectStaleArchives } from './staleness.js';
@@ -42,10 +43,11 @@ interface AdapterOptions extends ScanOptions {
   rootDir?: string;
   registry?: ScanRegistry;
   ruleFile?: ToolRuleFile;
+  toolRoots?: string[];
 }
 
 const defaultRules = path.resolve(import.meta.dirname, '../../../rules');
-const archiveFolders = /(^|\/)(brain|sessions|attachments|plans|generated_images|artifact-index|file-history|workspace)\//i;
+const archiveFolders = /(^|\/)(brain|sessions|attachments|plans|generated_images|file-history|workspace)\//i;
 
 interface Entry {
   file: string;
@@ -163,7 +165,11 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
   }
 }
 
-function inferSession(rel: string): string | undefined {
+function inferSession(rel: string, tool: ToolId): string | undefined {
+  if (tool === 'codex') {
+    const id = rel.match(/^(?:attachments|plans|generated_images|visualizations)\/([^/]+)\//i)?.[1];
+    if (id) return id;
+  }
   const match = rel.match(/(?:^|\/)(?:brain|sessions|conversations|archived_sessions)\/(?:\d{4}\/\d{2}\/\d{2}\/)?([^/]+)/i);
   if (!match) return undefined;
   const stem = match[1].replace(/\.(?:jsonl?|pb|bin|md)$/i, '');
@@ -467,12 +473,114 @@ function projectKey(workspace: string): string {
     .digest('hex').slice(0, 16);
 }
 
+function pathKey(file: string) {
+  return process.platform === 'win32' ? file.toLowerCase() : file;
+}
+
+function includeProject(ids: string[], projectId: string) {
+  return [...new Set([...ids.filter(id => id !== 'unclaimed'), projectId])];
+}
+
+function localPath(value: string) {
+  // Reject UNC, device, drive-relative and alternate stream paths before any filesystem access.
+  if (process.platform === 'win32') {
+    if (!/^[a-z]:[\\/]/i.test(value) || value.slice(2).includes(':')) return;
+    if (value.split(/[\\/]/).some(part => part !== '.' && part !== '..' && /[. ]$/.test(part))) return;
+  } else if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\') || /\/[a-z]:/i.test(value)) return;
+  return path.resolve(value);
+}
+
+function artifactPath(uri: unknown) {
+  if (typeof uri !== 'string') return;
+  const match = uri.match(/^(?:file:\/\/(?=\/)|file-changes:\/\/)([^?#]+)/i);
+  if (!match) return;
+  try {
+    const decoded = decodeURIComponent(match[1]).replace(/^\/(?=[a-z]:[\\/])/i, '');
+    return localPath(decoded);
+  } catch { return; }
+}
+
+interface IndexedArtifact {
+  file: string;
+  sessionId: string;
+  cwd?: string;
+  timestamp: number;
+}
+
+async function collectArtifacts(root: string, meta: Map<string, ExternalSessionMeta>, candidates: Map<string, IndexedArtifact>) {
+  const dir = path.join(root, 'artifact-index');
+  try { await rejectSymlinkOrJunction(dir); } catch { return; }
+  const indexes = (await readdir(dir, { withFileTypes: true }).catch(() => []))
+    .filter(entry => entry.isFile() && /^.+\.json$/i.test(entry.name));
+  // Keep only a few JSON buffers in flight. Most records are watcher events.
+  for (let i = 0; i < indexes.length; i += 4) {
+    await Promise.all(indexes.slice(i, i + 4).map(async ({ name }) => {
+      const index = assertPathWithinAllowedRoots(path.join(dir, name), [dir]);
+      const sessionId = name.slice(0, -5);
+      try {
+        await rejectSymlinkOrJunction(index);
+        const stat = await lstat(index);
+        if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return;
+        const data = JSON.parse(await readHeader(index, stat.size));
+        if (!Array.isArray(data?.artifacts)) return;
+        for (const artifact of data.artifacts) {
+          if (artifact?._meta?.sourceTool === 'WorkspaceWatcher') continue;
+          const file = artifactPath(artifact?.uri);
+          if (!file) continue;
+          const date = artifact.updatedAt || artifact.createdAt;
+          const timestamp = typeof date === 'number' || typeof date === 'string' ? new Date(date).getTime() || 0 : 0;
+          const key = pathKey(file);
+          const prior = candidates.get(key);
+          if (!prior || timestamp > prior.timestamp || (timestamp === prior.timestamp && sessionId < prior.sessionId)) {
+            candidates.set(key, { file, sessionId, cwd: meta.get(sessionId)?.cwd, timestamp });
+          }
+        }
+      } catch { /* Ignore unreadable, malformed or concurrently replaced indexes. */ }
+    }));
+  }
+}
+
+async function* verifiedArtifacts(candidates: Map<string, IndexedArtifact>, toolRoots: string[],
+  { allowedArchiveRoots, homeDir = os.homedir() }: ScanOptions) {
+  const files = [...candidates.values()];
+  const checkedRoots = new Set<string>();
+  for (let i = 0; i < files.length; i += 32) {
+    const batch = await Promise.all(files.slice(i, i + 32).map(async ({ file, sessionId, cwd, timestamp }) => {
+      if (toolRoots.some(root => contains(root, file)) ||
+          /(?:^|[\\/])(?:\.workbuddy|\.codex|\.gemini[\\/]antigravity|\.agentbay|\.git|node_modules)(?:[\\/]|$)/i.test(file)) return;
+      const workspace = cwd && localPath(cwd);
+      const inWorkspace = workspace && workspace !== path.parse(workspace).root && contains(workspace, file);
+      const root = inWorkspace ? workspace : path.dirname(file);
+      try {
+        // Indexed sources can live on another drive. Never add them to archive destinations.
+        if (!checkedRoots.has(root)) {
+          assertSafeArchiveTargetDir(root, allowedArchiveRoots ?? [root]);
+          await rejectSymlinkOrJunction(root);
+          checkedRoots.add(root);
+        }
+        assertPathWithinAllowedRoots(file, [root]);
+        await rejectSymlinkOrJunction(file);
+        const stat = await lstat(file);
+        if (!stat.isFile() || await isRedirectStub(file)) return;
+        const displayRoot = contains(root, homeDir) && contains(homeDir, file) ? homeDir : root;
+        const displayPath = inWorkspace || displayRoot === homeDir
+          ? path.relative(displayRoot, file).split(path.sep).join('/')
+          : path.win32.basename(root) + '/' + path.basename(file);
+        return { file, sessionId, cwd, root, displayPath, sizeBytes: stat.size,
+          modifiedAt: new Date(stat.mtimeMs).toISOString(), updatedAt: new Date(timestamp || stat.mtimeMs).toISOString() };
+      } catch { return; }
+    }));
+    for (const item of batch) if (item) yield item;
+  }
+}
+
 abstract class FileAdapter implements ToolAdapter {
   abstract readonly toolId: ToolId;
   readonly capabilities = {
     canNativeRename: true, canInferWorkspace: true, canParseBlobs: false, canDetectLocks: true,
   };
   readonly projectNames = new Map<string, string>();
+  readonly artifactRoots = new Set<string>();
   private sessions?: SessionRecord[];
 
   private readonly options: AdapterOptions;
@@ -483,10 +591,11 @@ abstract class FileAdapter implements ToolAdapter {
 
   private async config() {
     const { ruleFile, rulesDir, homeDir, rootDir } = this.options;
-    const rules = ruleFile ?? (await loadToolRules(rulesDir ?? defaultRules, homeDir))
-      .find(r => r.toolId === this.toolId);
+    const files = ruleFile ? [ruleFile] : await loadToolRules(rulesDir ?? defaultRules, homeDir);
+    const rules = files.find(r => r.toolId === this.toolId);
     const roots = (rootDir ? [rootDir] : rules?.roots ?? []).map(r => path.resolve(r));
-    return { roots, rules: rules?.rules ?? [] };
+    const toolRoots = this.options.toolRoots ?? [...new Set([...roots, ...files.flatMap(f => f.roots)])];
+    return { roots, toolRoots, rules: rules?.rules ?? [] };
   }
 
   async isLocked(targetPath: string) {
@@ -495,7 +604,7 @@ abstract class FileAdapter implements ToolAdapter {
       const rel = path.relative(root, targetPath).split(path.sep).join('/');
       if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('../')) {
         const { riskTier, category } = classifyRelativePath(rel, rules);
-        const id = riskTier === 'safe' || riskTier === 'protected' ? undefined : inferSession(rel);
+        const id = riskTier === 'safe' || riskTier === 'protected' ? undefined : inferSession(rel, this.toolId);
         const stat = await lstat(targetPath).catch(() => undefined);
         if (!stat || stat.isSymbolicLink()) return true;
         const modified = stat.isDirectory() && this.toolId === 'workbuddy'
@@ -507,10 +616,13 @@ abstract class FileAdapter implements ToolAdapter {
   }
 
   async scan(): Promise<ScanItem[]> {
-    const { roots, rules } = await this.config();
+    const { roots, rules, toolRoots } = await this.config();
     const registry = this.options.registry ?? new ScanRegistry();
     const items: ScanItem[] = [];
     const sessions = new Map<string, SessionRecord>();
+    const artifacts = new Map<string, IndexedArtifact>();
+    const needsArchive = (file: string) => !this.options.ledger?.hasArchive(this.toolId, file);
+    this.artifactRoots.clear();
     this.projectNames.clear();
     const projectIdsFor = (names: string[]) => [...new Set(names.map(workspace => {
       const id = projectKey(workspace);
@@ -522,12 +634,13 @@ abstract class FileAdapter implements ToolAdapter {
       const extMeta = await loadExternalSessionMeta(this.toolId, root);
       const checkedTranscripts = new Set<string>();
       const locks = await readLocks(this.toolId, root);
-      const needsArchive = (file: string) => !this.options.ledger?.hasArchive(this.toolId, file);
+      if (this.toolId === 'workbuddy') await collectArtifacts(root, extMeta, artifacts);
       for await (const entry of walk(root, rules, needsArchive)) {
         const { file, size, mtime, count, digest } = entry;
         const rel = path.relative(root, file).split(path.sep).join('/');
         const { riskTier, category } = classifyRelativePath(rel, rules);
-        const sessionId = riskTier === 'safe' || riskTier === 'protected' ? undefined : inferSession(rel);
+        const sessionId = riskTier === 'safe' || riskTier === 'protected' ? undefined : inferSession(rel, this.toolId);
+        const codexArtifact = this.toolId === 'codex' && category === 'artifacts';
         const locked = !!entry.incomplete || locks(rel, mtime, sessionId, category);
         const check = async () => {
           if (entry.incomplete) return true;
@@ -540,10 +653,10 @@ abstract class FileAdapter implements ToolAdapter {
         };
         const ext = sessionId ? extMeta.get(sessionId) : undefined;
         const inferTopic = this.toolId === 'codex' && !ext?.title && /^rollout-.*\.jsonl$/i.test(path.basename(file));
-        const meta = !count && riskTier !== 'protected' && (sessionId || archiveFolders.test(rel))
+        const meta = !count && !codexArtifact && riskTier !== 'protected' && (sessionId || archiveFolders.test(rel))
           ? await metadata(file, inferTopic, size) : {};
         const projectIds = projectIdsFor(workspaceNames(ext?.cwd ? { ...meta, cwd: ext.cwd } : meta, rel));
-        if (sessionId) {
+        if (sessionId && !codexArtifact) {
           const session: SessionRecord = sessions.get(sessionId) ?? {
             toolId: this.toolId, sessionId, nativeTitle: '', canonicalTitle: sessionId,
             isLocalAlias: false, projectIds: [], updatedAt: '', locked,
@@ -590,11 +703,37 @@ abstract class FileAdapter implements ToolAdapter {
         });
       }
     }
+    for await (const artifact of verifiedArtifacts(artifacts, toolRoots, this.options)) {
+      const { file, sessionId, cwd, root, updatedAt, displayPath, sizeBytes, modifiedAt } = artifact;
+      const session = sessions.get(sessionId) ?? {
+        toolId: this.toolId, sessionId, nativeTitle: '', canonicalTitle: sessionId,
+        isLocalAlias: false, projectIds: [], updatedAt, locked: false,
+      };
+      const projectIds = projectIdsFor(workspaceNames({ cwd }, ''));
+      session.projectIds = [...new Set([...session.projectIds, ...projectIds])];
+      if (updatedAt > session.updatedAt) session.updatedAt = updatedAt;
+      sessions.set(sessionId, session);
+      this.artifactRoots.add(root);
+      items.push(registry.register({
+        toolId: this.toolId, path: file, displayPath, sizeBytes, modifiedAt, isWorkspaceFile: true,
+        riskTier: 'history', category: 'artifacts', sessionId, locked: false, projectIds: session.projectIds,
+        unarchivedWarning: needsArchive(file),
+      }));
+    }
     this.sessions = [...sessions.values()];
     for (const session of this.sessions) {
       if (!session.projectIds.length) session.projectIds = ['unclaimed'];
     }
     for (const item of items) {
+      // Codex artifact folders can be blob IDs. Wait for both the index and transcripts.
+      if (this.toolId === 'codex' && item.category === 'artifacts' && item.sessionId) {
+        const session = sessions.get(item.sessionId);
+        if (!session) delete item.sessionId;
+        else {
+          session.locked ||= item.locked;
+          if (item.modifiedAt && item.modifiedAt > session.updatedAt) session.updatedAt = item.modifiedAt;
+        }
+      }
       if (item.sessionId) item.projectIds = sessions.get(item.sessionId)?.projectIds;
       if (!item.projectIds?.length) item.projectIds = ['unclaimed'];
       item.projectId = item.projectIds[0];
@@ -640,7 +779,9 @@ function contains(parent: string, child: string) {
 
 export async function scanAllTools(options: ScanOptions & { rootOverrides?: Partial<Record<ToolId, string>> } = {}) {
   const registry = new ScanRegistry();
-  const allowedRoots = new Set<string>();
+  const scanRoots = new Set<string>();
+  const artifactRoots = new Set<string>();
+  const indexed = new Map<string, ScanItem>();
   const toolRoots: Partial<Record<ToolId, string>> = {};
   const sessions: SessionRecord[] = [];
   const projects = new Map<string, {
@@ -648,38 +789,50 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     itemCount: number; sizeBytes: number; sessionCount: number;
   }>();
   const files = await loadToolRules(options.rulesDir ?? defaultRules, options.homeDir);
+  const allToolRoots = [...files.flatMap(file => file.roots), ...Object.values(options.rootOverrides ?? {})];
   for (const ruleFile of files) {
     const rootDir = options.rootOverrides?.[ruleFile.toolId];
     const roots = (rootDir ? [rootDir] : ruleFile.roots).map(root => path.resolve(root));
-    for (const root of roots) allowedRoots.add(root);
+    for (const root of roots) scanRoots.add(root);
     // Never guess which native store to update if a tool spans multiple roots.
     if (roots.length === 1) toolRoots[ruleFile.toolId] = roots[0];
     const Adapter = adapters[ruleFile.toolId];
-    const adapter = new Adapter({ ...options, registry, ruleFile, rootDir });
-    await adapter.scan();
+    const adapter = new Adapter({ ...options, registry, ruleFile, rootDir, toolRoots: allToolRoots });
+    const scanned = await adapter.scan();
+    for (const root of adapter.artifactRoots) artifactRoots.add(root);
+    for (const item of scanned) if (item.isWorkspaceFile) indexed.set(pathKey(item.path), item);
     sessions.push(...await adapter.listSessions());
     for (const [projectId, name] of adapter.projectNames) {
       projects.set(projectId, { projectId, name, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
     }
   }
+  const workbuddySessions = new Map(sessions.filter(s => s.toolId === 'workbuddy').map(s => [s.sessionId, s]));
   for (const { dirPath, name } of options.ledger?.listScanDirs() ?? []) {
     let root: string;
     try {
       root = assertSafeArchiveTargetDir(dirPath, options.allowedArchiveRoots);
       await rejectSymlinkOrJunction(root);
-      if ([...allowedRoots].some(other => contains(root, other) || contains(other, root))) continue;
+      if ([...scanRoots].some(other => contains(root, other) || contains(other, root))) continue;
     } catch { continue; } // A registered folder may have been removed or replaced by a link.
-    allowedRoots.add(root);
+    scanRoots.add(root);
     const projectId = projectKey(root);
     projects.set(projectId, { projectId, name, isScanDir: true, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
     let count = 0;
     for await (const { file, size, mtime } of workspaceFiles(root)) {
-      registry.register({
-        toolId: 'workspace', path: file, displayPath: path.relative(root, file).split(path.sep).join('/'),
-        riskTier: 'history', category: 'project_docs', projectId, projectIds: [projectId], locked: false,
-        sizeBytes: size, modifiedAt: new Date(mtime).toISOString(),
-        unarchivedWarning: !options.ledger?.hasArchive('workspace', file),
-      });
+      const existing = indexed.get(pathKey(file));
+      if (existing) {
+        existing.projectIds = includeProject(existing.projectIds ?? [], projectId);
+        existing.projectId = existing.projectIds[0];
+        const session = existing.sessionId && workbuddySessions.get(existing.sessionId);
+        if (session) session.projectIds = includeProject(session.projectIds, projectId);
+      } else {
+        registry.register({
+          toolId: 'workspace', path: file, displayPath: path.relative(root, file).split(path.sep).join('/'),
+          riskTier: 'history', category: 'project_docs', projectId, projectIds: [projectId], locked: false,
+          sizeBytes: size, modifiedAt: new Date(mtime).toISOString(),
+          unarchivedWarning: !options.ledger?.hasArchive('workspace', file),
+        });
+      }
       if (++count >= 5000) break;
     }
   }
@@ -742,6 +895,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   }
   return {
     overview, projects: [...projects.values()], unclaimed: items.filter(i => i.projectId === 'unclaimed'),
-    sessions, items, registry, toolRoots, allowedRoots: [...allowedRoots],
+    sessions, items, registry, toolRoots, scanRoots: [...scanRoots],
+    allowedRoots: [...new Set([...scanRoots, ...artifactRoots])],
   };
 }

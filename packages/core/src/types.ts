@@ -17,6 +17,7 @@ export interface ScanItem {
   sizeBytes: number;
   fileCount?: number;
   isDirectoryGroup?: boolean;
+  isWorkspaceFile?: boolean;
   riskTier: RiskTier;
   category: string;
   projectId?: string;

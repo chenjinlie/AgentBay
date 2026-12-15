@@ -63,7 +63,7 @@ const imageTypes = new Map([
   ['.gif', 'image/gif'], ['.webp', 'image/webp'],
 ]);
 // Only these groups have per-file archive checks in core/adapters.ts.
-const archiveFolders = /(^|\/)(brain|sessions|attachments|plans|generated_images|artifact-index|file-history|workspace)\//i;
+const archiveFolders = /(^|\/)(brain|sessions|attachments|plans|generated_images|file-history|workspace)\//i;
 const textExtension = /^\.(md|markdown|txt|json|jsonl|ts|tsx|js|jsx|mjs|cjs|py|sql|csv|ya?ml|xml|html?|css|log|sh|ps1|toml|ini|rs|go|java|c|h|cpp|cs|rb|php|vue)$/i;
 
 async function filePreview(targetPath: string, sizeBytes: number) {
@@ -283,7 +283,7 @@ export function createServer(options: ServerOptions = {}) {
     if (typeof value !== 'string' || !value.trim() || !snapshot) return;
     try {
       const target = assertSafeArchiveTargetDir(value.trim(), options.allowedArchiveRoots);
-      for (const root of snapshot.allowedRoots) {
+      for (const root of scanDir ? snapshot.scanRoots : snapshot.allowedRoots) {
         const rel = path.relative(root, target);
         if (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) return;
         if (scanDir) {

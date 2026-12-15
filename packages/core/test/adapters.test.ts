@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
-import { AgentBayLedger, scanAllTools } from '../dist/index.js';
+import { pathToFileURL } from 'node:url';
+import { AgentBayLedger, assertPathWithinAllowedRoots, scanAllTools } from '../dist/index.js';
 
 async function fixture(t: TestContext) {
   const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-adapters-'));
@@ -63,6 +64,124 @@ test('native indexes, annotations and workspace URIs resolve even without visibl
   assert.deepEqual(sessions.get('empty')?.projectIds, ['unclaimed']);
   assert.deepEqual(snapshot.projects.map(p => p.name).sort(), ['Shared Folder', 'project']);
   assert.equal(snapshot.projects.find(p => p.name === 'Shared Folder')?.sessionCount, 2);
+});
+
+test('WorkBuddy indexes link local artifacts to the latest session and preserve overlapping local scans', async t => {
+  const { homeDir, db, add, scan, ledger } = await fixture(t);
+  const cwd = path.join(homeDir, 'Project');
+  const report = await add('Project/docs/报告 #1.md', 'report');
+  const script = await add('External/code sample.py', 'print(1)');
+  const other = await add('Project/other.md');
+  db('wb/workbuddy.db', [
+    'CREATE TABLE sessions(id, title, custom_title, cwd)',
+    `INSERT INTO sessions VALUES ('current', '获取 workbuddy 所有对话文件', '', '${cwd.replaceAll("'", "''")}')`,
+  ].join(';'));
+  await add('wb/artifact-index/current.json', JSON.stringify({ artifacts: [
+    { uri: pathToFileURL(report).href, updatedAt: '2026-02-01T00:00:00Z' },
+    { uri: pathToFileURL(script).href, updatedAt: '2026-01-01T00:00:00Z' },
+  ] }));
+  const duplicate = process.platform === 'win32' ? report.toUpperCase() : report;
+  await add('wb/artifact-index/other.json', JSON.stringify({ artifacts: [
+    { uri: pathToFileURL(duplicate).href, createdAt: '2026-01-01T00:00:00Z' },
+    { uri: 'file-changes://' + encodeURIComponent(script), createdAt: Date.parse('2026-02-01T00:00:00Z') },
+  ] }));
+
+  const { allowedRoots, items, sessions, projects, registry } = await scan();
+  const docs = items.filter(i => i.category === 'artifacts');
+  assert.equal(docs.length, 2);
+  const doc = docs.find(i => i.path === report);
+  const code = docs.find(i => i.path === script);
+  assert.ok(doc && code);
+  assert.equal(doc.displayPath, 'docs/报告 #1.md');
+  assert.equal(doc.sizeBytes, 6);
+  assert.equal(doc.sessionId, 'current');
+  assert.deepEqual(doc.projectIds, [projects.find(p => p.name === 'Project')?.projectId]);
+  assert.equal(code.displayPath, 'External/code sample.py');
+  assert.equal(code.sessionId, 'other');
+  assert.equal(sessions.find(s => s.sessionId === 'other')?.updatedAt, '2026-02-01T00:00:00.000Z');
+  assert.ok(allowedRoots.includes(cwd));
+  assert.ok(allowedRoots.includes(path.dirname(script)));
+  assert.ok(!allowedRoots.includes(homeDir));
+  for (const item of docs) {
+    assert.equal(item.toolId, 'workbuddy');
+    assert.equal(item.riskTier, 'history');
+    assert.equal(item.locked, false);
+    assert.equal(item.unarchivedWarning, true);
+    assert.ok(item.modifiedAt && item.displayPath);
+    assert.doesNotMatch(item.displayPath, /[a-z]:|^[/\\]/i);
+    assert.equal(assertPathWithinAllowedRoots(item.path, allowedRoots), item.path);
+    assert.equal(registry.getById(item.itemId), item);
+    const session = sessions.find(s => s.toolId === item.toolId && s.sessionId === item.sessionId);
+    assert.ok(session?.updatedAt);
+    assert.deepEqual(session.projectIds, item.projectIds);
+  }
+
+  ledger.addScanDir(cwd, 'Local');
+  const again = await scan();
+  assert.deepEqual(again.items.filter(i => i.path === report).map(i => i.sessionId), ['current']);
+  assert.ok(again.items.some(i => i.path === other && i.toolId === 'workspace'));
+});
+
+test('WorkBuddy protects its indexes and rejects invalid, internal, linked and watcher artifacts', async t => {
+  const { homeDir, scan, add, rootOverrides } = await fixture(t);
+  const target = await add('private/hidden.md');
+  const link = path.join(homeDir, 'link');
+  await symlink(path.dirname(target), link, process.platform === 'win32' ? 'junction' : 'dir');
+  const ignored = [
+    'wb/cache/internal.md', 'ag/cache/internal.md', 'cx/cache/internal.md',
+    '.workbuddy/local.md', '.codex/local.md', '.gemini/antigravity/local.md',
+    'project/.git/log', 'project/node_modules/entry.js', 'project/.workbuddy/local.md',
+  ];
+  const paths = await Promise.all(ignored.map(name => add(name)));
+  paths.push(path.join(link, 'hidden.md'), path.join(homeDir, 'missing.md'),
+    await add('project/old.archived.md', '<!-- AgentBay archive -->'));
+  await add('wb/artifact-index/invalid.json', '{');
+  await add('wb/changes-index/ignored.json', '{}');
+  const uri = pathToFileURL(target).href;
+  await add('wb/artifact-index/large.json', JSON.stringify({ artifacts: [{ uri }] }) + ' '.repeat(16 * 1024 * 1024));
+  await add('wb/artifact-index/ignored.json', JSON.stringify({ artifacts: [
+    null, { uri: 4 }, { uri: 'file:///%ZZ' }, { uri: 'file://remote' + new URL(uri).pathname },
+    { uri: 'agent://' + target }, { uri: 'mcp-app://' + target },
+    { uri, _meta: { sourceTool: 'WorkspaceWatcher' } },
+    ...paths.map(file => ({ uri: pathToFileURL(file).href })),
+  ] }));
+  const { items, allowedRoots } = await scan();
+  assert.deepEqual(new Set(allowedRoots), new Set(Object.values(rootOverrides)));
+  assert.ok(!items.some(i => i.toolId === 'workbuddy' && i.category === 'artifacts'));
+  for (const name of ['artifact-index', 'changes-index']) {
+    const group = items.find(i => i.path === path.join(rootOverrides.workbuddy, name));
+    assert.equal(group?.riskTier, 'protected');
+    assert.equal(group.category, 'state');
+    assert.equal(group.unarchivedWarning, false);
+  }
+});
+
+test('WorkBuddy does not follow a linked artifact index directory', async t => {
+  const { homeDir, scan, add, rootOverrides } = await fixture(t);
+  const uri = pathToFileURL(await add('docs/private.md')).href;
+  await add('indexes/session.json', JSON.stringify({ artifacts: [{ uri }] }));
+  await symlink(path.join(homeDir, 'indexes'), path.join(rootOverrides.workbuddy, 'artifact-index'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+  const { items, allowedRoots } = await scan();
+  assert.deepEqual(items, []);
+  assert.deepEqual(new Set(allowedRoots), new Set(Object.values(rootOverrides)));
+});
+
+test('Codex associates artifact folders only with known sessions', async t => {
+  const { scan, add } = await fixture(t);
+  const id = 'f5f528af-7955-417e-a2d0-a39b20df0b04';
+  await add('cx/session_index.jsonl', JSON.stringify({ id, thread_name: 'Export' }));
+  const image = await add(`cx/generated_images/${id}/image.png`);
+  const plan = await add(`cx/plans/${id}/plan.md`);
+  const attachment = await add('cx/attachments/b619211b-cf97-4c97-a13c-a39e610764dd/file.txt');
+  await add('cx/sessions/other.jsonl', '{}');
+  const data = await add('cx/visualizations/other/output.json', '{"title":"not a session title"}');
+  const { items, sessions } = await scan();
+  assert.deepEqual(sessions.map(s => s.sessionId).sort(), [id, 'other']);
+  assert.equal(items.find(i => i.path === data)?.sessionId, 'other');
+  assert.equal(sessions.find(s => s.sessionId === 'other')?.nativeTitle, '');
+  assert.deepEqual(items.filter(i => i.sessionId === id).map(i => i.path).sort(), [image, plan].sort());
+  assert.equal(items.find(i => i.path === attachment)?.sessionId, undefined);
 });
 
 test('Codex finds the first real user message after a large developer preamble', async t => {
