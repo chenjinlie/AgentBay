@@ -38,6 +38,7 @@ export interface SessionRecord {
   projectIds: string[];
   updatedAt: string;
   locked: boolean;
+  isSubagent?: boolean;
 }
 
 export interface ProjectMapping {

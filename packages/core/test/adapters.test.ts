@@ -237,6 +237,41 @@ test('Antigravity prefers late user input and only uses planner thinking with ta
   });
 });
 
+test('Antigravity flags brain sessions with agent-only transcripts as subagents', async t => {
+  const { scan, add, db } = await fixture(t);
+  const system = JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'Plan mode is enabled.' });
+  const planner = JSON.stringify({ type: 'PLANNER_RESPONSE', thinking: '规划导入步骤' });
+  const user = JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>帮我检查导入</USER_REQUEST>' });
+  const transcript = (id: string, lines: string[]) =>
+    add(`ag/brain/${id}/.system_generated/logs/transcript.jsonl`, lines.join('\n'));
+  await transcript('sub', [system, planner]);
+  await transcript('planner', [planner]);
+  await transcript('userfirst', [user, system]);
+  await transcript('hasuser', [system, user]);
+  await transcript('padded', [
+    system, JSON.stringify({ type: 'TOOL_RESULT', content: 'x'.repeat(64 * 1024) }), user,
+  ]);
+  await transcript('with-md', [system, planner]);
+  await add('ag/brain/with-md/task.md', '# 用户文档');
+  await transcript('with-meta', [system, planner]);
+  await add('ag/brain/with-meta/task.md.metadata.json', JSON.stringify({ summary: '摘要' }));
+  await transcript('annotated', [system, planner]);
+  await add('ag/annotations/annotated.pbtxt', 'title: "现有标题"');
+  await transcript('indexed', [system, planner]);
+  db('ag/conversation_summaries.db', [
+    'CREATE TABLE conversation_summaries(conversation_id, title, preview, workspace_uris)',
+    "INSERT INTO conversation_summaries VALUES ('indexed', '索引标题', NULL, '')",
+  ].join(';'));
+  const { sessions } = await scan();
+  const byId = new Map(sessions.map(s => [s.sessionId, s]));
+  assert.equal(byId.get('sub')?.isSubagent, true);
+  assert.equal(byId.get('planner')?.isSubagent, true);
+  assert.equal(byId.get('padded')?.isSubagent, true);
+  for (const id of ['userfirst', 'hasuser', 'with-md', 'with-meta', 'annotated', 'indexed']) {
+    assert.notEqual(byId.get(id)?.isSubagent, true, id);
+  }
+});
+
 test('offline topics prefer real user input, obey read limits and leave sessions unnamed', async t => {
   const { scan, add } = await fixture(t);
   const user = (text: string) => JSON.stringify({ payload: { role: 'user', content: [{ text }] } });

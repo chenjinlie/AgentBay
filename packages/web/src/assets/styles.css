@@ -212,6 +212,16 @@ pre {font:13px/1.75 Consolas,monospace;white-space:pre-wrap}
 .preview img {width:100%;height:auto}
 .detail {padding:11px 0;border-bottom:1px solid var(--line);font-size:13px}
 .detail small {margin-top:5px}
+.rename-summary {flex-wrap:wrap;gap:8px}
+.rename-summary .badge {font-size:12px}
+.rename-list {display:flex;flex-direction:column}
+.rename-row {display:flex;align-items:flex-start;gap:10px}
+.rename-field {display:flex;flex-direction:column;gap:6px;min-width:0}
+.rename-title {gap:8px;align-items:center;flex-wrap:nowrap}
+.rename-old {flex:0 1 38%;min-width:0;color:var(--muted)}
+.rename-input {flex:1;min-width:120px;padding:6px 10px}
+.rename-row small {margin-top:0}
+.rename-hint {font-size:12px}
 textarea {resize:vertical;min-height:76px}
 @media(max-width:1050px) {
   .row {gap:10px;padding:14px 12px}

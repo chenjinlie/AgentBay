@@ -366,6 +366,46 @@ async function antigravityTopic(root: string, rel: string, file: string, meta: R
   if (/\.(?:md|markdown)$/i.test(rel)) return topic((await readHeader(file, 4096)).match(/^#+[ \t]+(.+)$/m)?.[1]);
 }
 
+function isSubagentTranscript(text: string): boolean {
+  let first: string | undefined;
+  let hasUser = false;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const type = row?.type ?? row?.payload?.type;
+    if (typeof type !== 'string') continue;
+    first ??= type;
+    if (type === 'USER_INPUT' || row?.payload?.type === 'USER_INPUT') hasUser = true;
+  }
+  return !hasUser && (first === 'SYSTEM_MESSAGE' || first === 'PLANNER_RESPONSE');
+}
+
+async function isAntigravitySubagent(root: string, folder: string, cache: Map<string, boolean>) {
+  const cached = cache.get(folder);
+  if (cached !== undefined) return cached;
+  let result = false;
+  try {
+    const dir = path.join(root, 'brain', folder);
+    if (!(await lstat(dir)).isDirectory()) throw new Error('Not a directory');
+    assertPathWithinAllowedRoots(dir, [root]);
+    await rejectSymlinkOrJunction(dir);
+    const entries = await readdir(dir, { withFileTypes: true });
+    const hasUserArtifact = entries.some(entry =>
+      entry.isFile() && /\.(?:md|markdown|metadata\.json)$/i.test(entry.name));
+    if (!hasUserArtifact) {
+      const transcript = path.join(dir, '.system_generated', 'logs', 'transcript.jsonl');
+      assertPathWithinAllowedRoots(transcript, [root]);
+      await rejectSymlinkOrJunction(transcript);
+      if ((await lstat(transcript)).isFile()) {
+        result = isSubagentTranscript(await readHeader(transcript, 64 * 1024));
+      }
+    }
+  } catch { result = false; }
+  cache.set(folder, result);
+  return result;
+}
+
 interface ExternalSessionMeta {
   title?: string;
   cwd?: string;
@@ -633,6 +673,7 @@ abstract class FileAdapter implements ToolAdapter {
       try { await rejectSymlinkOrJunction(root); } catch { continue; }
       const extMeta = await loadExternalSessionMeta(this.toolId, root);
       const checkedTranscripts = new Set<string>();
+      const subagentCache = new Map<string, boolean>();
       const locks = await readLocks(this.toolId, root);
       if (this.toolId === 'workbuddy') await collectArtifacts(root, extMeta, artifacts);
       for await (const entry of walk(root, rules, needsArchive)) {
@@ -676,6 +717,12 @@ abstract class FileAdapter implements ToolAdapter {
           if (alias) {
             session.canonicalTitle = alias;
             session.isLocalAlias = true;
+          }
+          if (this.toolId === 'antigravity' && !ext && !session.nativeTitle && !session.isSubagent) {
+            const folder = rel.match(/^brain\/([^/]+)\//i)?.[1];
+            if (folder && await isAntigravitySubagent(root, folder, subagentCache)) {
+              session.isSubagent = true;
+            }
           }
           session.projectIds = [...new Set([...session.projectIds, ...projectIds])];
           session.locked ||= locked;

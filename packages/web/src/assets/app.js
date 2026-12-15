@@ -226,7 +226,7 @@ function navigate(next, id = '') {
 }
 
 function navigation() {
-  const allSessions = [...sessions.values()];
+  const allSessions = [...sessions.values()].filter(isMainSession);
   const visibleProjects = [...projects.values()].filter(p =>
     p.projectId !== 'unclaimed' && (p.docs.length || p.sessionCount || p.isScanDir)
   );
@@ -277,19 +277,25 @@ function navigation() {
   }
   list.replaceChildren(fragment);
 }
-const visibleSession = s => (!tool || s.toolId === tool) && (!onlyWithDocs || s.docs.some(isOutput));
+const isMainSession = s => !s.isSubagent;
+const visibleSession = s => isMainSession(s) && (!tool || s.toolId === tool) && (!onlyWithDocs || s.docs.some(isOutput));
 const sessionDocs = () => [...sessions.values()].filter(visibleSession).flatMap(s => s.docs);
+const formattedTitle = /^\d{4}\|[^|]+\|.+$/;
+const needsFormatting = s => !!(s.nativeTitle || s.suggestedTopic ||
+    (s.canonicalTitle && s.canonicalTitle !== s.sessionId)) &&
+  !formattedTitle.test((s.canonicalTitle || '').trim());
 function render() {
   navigation();
   const project = mode === 'projects' && projects.get(scope);
-  const session = mode === 'sessions' && sessions.get(scope);
+  const scopedSession = mode === 'sessions' && scope ? sessions.get(scope) : null;
+  const session = scopedSession && isMainSession(scopedSession) ? scopedSession : null;
   const items = project?.docs || session?.docs || (mode === 'sessions' ? sessionDocs() : docs);
   $('title').textContent = project?.name || (session ? titleOf(session) : {
     projects: '全部项目', sessions: '全部对话', clean: '清理垃圾', history: '会话治理与历史记录'
   }[mode]);
   $('title').title = $('title').textContent;
   $('summary').textContent = mode === 'clean' ? '只清理你确认的内容' : mode === 'history'
-    ? sessions.size + ' 个对话 · 查看近期操作与归档' :
+    ? [...sessions.values()].filter(isMainSession).length + ' 个对话 · 查看近期操作与归档' :
     '共 ' + count(items) + ' 个文件（' + bytes(size(items)) + '）· ' + count(items.filter(pending)) + ' 个未归档';
   search.closest('label').hidden = mode === 'clean';
   $('actions').replaceChildren();
@@ -298,7 +304,11 @@ function render() {
       (project.sessionCount || 0) + ' 个对话' : '项目与文档';
     $('actions').append(box('line', el('h3', 'grow', label), addDirectoryButton()));
   }
-  if (mode === 'sessions') $('actions').append(renameActions());
+  if (mode === 'sessions' && !scope) {
+    const visibleSessions = [...sessions.values()].filter(s => isMainSession(s) && visibleSession(s));
+    const needsFormat = visibleSessions.filter(needsFormatting);
+    $('actions').append(renameActions(visibleSessions, needsFormat));
+  }
   if (project) $('actions').append(settings(project));
   if (session) $('actions').append(sessionActions(session));
   renderContent(items);
@@ -313,7 +323,8 @@ function renderContent(items) {
   if (mode === 'clean') return cleanup();
   const query = search.value.trim().toLowerCase();
   const matches = (...parts) => parts.join(' ').toLowerCase().includes(query);
-  if (mode === 'history') return historyView([...sessions.values()].filter(s => matches(titleOf(s), s.toolId)));
+  if (mode === 'history') return historyView([...sessions.values()].filter(s =>
+    isMainSession(s) && matches(titleOf(s), s.toolId)));
   const results = query ? items.filter(i => {
     const s = sessions.get(sessionKey(i));
     return matches(i.displayPath, i.toolId, s && titleOf(s), ...i.projectIds.map(id => projects.get(id)?.name));
@@ -721,17 +732,17 @@ function sessionActions(s) {
   return box('line shortcuts', button('重命名对话', () => rename([s])), button('生成续聊包', () => handoff(s), 'primary'));
 }
 const renameTemplate = '{MMDD}|{type}|{topic}';
-function renameActions() {
-  const all = [...sessions.values()];
-  const unnamed = all.filter(s => !sessionName(s));
-  return box('line card settings', box('grow', el('strong', '', '共 ' + all.length + ' 个对话 · ' +
-    unnamed.length + ' 个未命名'), el('small', '', '范围为全部工具，预览后可单独勾选。')),
-    button('一键重写未命名对话 (' + unnamed.length + ')', () => previewRename(unnamed, { template: renameTemplate }),
-      'primary', !unnamed.length),
-    button('批量规范全部对话名', () => rename(all, true), '', !all.length));
+function renameActions(visibleSessions, needsFormat) {
+  return box('line card settings', box('grow', el('strong', '', '共 ' + visibleSessions.length + ' 个对话 · ' +
+    needsFormat.length + ' 个待规范命名'), el('small', '', '范围为当前筛选，预览后可逐条编辑并勾选。')),
+    button('一键规范对话名 (' + needsFormat.length + ')', () =>
+      previewRename(needsFormat, { template: renameTemplate }), 'primary', !needsFormat.length),
+    button('手动批量重命名 (' + visibleSessions.length + ')', () => rename(visibleSessions, true),
+      '', !visibleSessions.length));
 }
 
 function rename(list, batch = false) {
+  if (batch) list = list.filter(isMainSession);
   const input = field(batch ? '改名模板' : '新对话名', batch ? renameTemplate : sessionName(list[0]));
   popup(batch ? '批量重命名' : '重命名对话', input, button('预览新名称', () => {
     const value = input.value.trim();
@@ -742,15 +753,45 @@ function rename(list, batch = false) {
 function previewRename(list, options) {
   run(async () => {
     const rows = await request('rename/preview', { sessionIds: list.map(sessionKey), ...options });
-    const chosen = new Set(rows);
-    const details = box('details');
-    for (const row of rows) details.append(el('label', 'detail',
-      check(row.proposedTitle, true, v => v ? chosen.add(row) : chosen.delete(row)),
-      box('grow', titleOf(sessions.get(sessionKey(row))) + ' → ', el('strong', '', row.proposedTitle),
-        el('small', '', tools[row.toolId] + ' · ' + (row.willNativeRename ? '将同步写入原工具' : '仅在本机显示')))));
-    popup('确认新名称', details, button('应用改名', () => run(async () => {
-      if (!chosen.size) throw new Error('请先选择对话');
-      const items = [...chosen].map(row => ({ toolId: row.toolId, sessionId: row.sessionId, newTitle: row.proposedTitle }));
+    const details = box('details rename-list');
+    const controls = [];
+    let preChecked = 0;
+    for (const row of rows) {
+      const preselected = !!(row.hasRealTopic && row.proposedTitle &&
+        row.proposedTitle !== row.currentCanonicalTitle);
+      if (preselected) preChecked++;
+      const current = sessions.get(sessionKey(row));
+      const oldTitle = current ? titleOf(current) : (row.currentCanonicalTitle || row.sessionId || '');
+      const input = field('新对话名', row.proposedTitle || '');
+      input.className = 'rename-input';
+      const state = { row, input, checked: preselected };
+      const checkbox = check(row.proposedTitle || oldTitle || '选择对话', preselected, value => {
+        state.checked = value;
+      });
+      state.checkbox = checkbox;
+      input.oninput = () => {
+        const hasText = input.value.trim().length > 0;
+        checkbox.checked = hasText;
+        state.checked = hasText;
+      };
+      controls.push(state);
+      details.append(box('detail rename-row', checkbox,
+        box('grow rename-field',
+          box('line rename-title', span(oldTitle, 'clip rename-old'), span('→', 'muted'), input),
+          el('small', '', tools[row.toolId] + ' · ' + (row.willNativeRename ? '将同步写入原工具' : '仅在本机显示')),
+          row.hasRealTopic ? null : el('small', 'orange rename-hint', '无自动摘要（请手填新名称后勾选）'))));
+    }
+    const summary = box('line rename-summary',
+      span('已预勾选 ' + preChecked + ' 个', 'badge green'),
+      span('跳过 ' + (rows.length - preChecked) + ' 个', 'badge muted'));
+    popup('确认新名称', summary, details, button('应用改名', () => run(async () => {
+      const items = controls.filter(control => control.checked).map(control => ({
+        toolId: control.row.toolId,
+        sessionId: control.row.sessionId,
+        newTitle: control.input.value.trim(),
+      }));
+      if (!items.length) throw new Error('请先选择对话');
+      if (items.some(item => !item.newTitle)) throw new Error('请填写新对话名');
       const result = await request('rename/apply', { items });
       notice('已同步 ' + result.nativeRenamed + ' 个 · 本机改名 ' + result.localAliased + ' 个 · 失败 ' + result.failed + ' 个');
       await scan();

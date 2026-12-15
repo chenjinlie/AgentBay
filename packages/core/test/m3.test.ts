@@ -46,8 +46,40 @@ test('preview ignores UUID placeholders and prefers canonical, native and then o
     { ...row, canonicalTitle: '部署工具', nativeTitle: '分析速度' },
     { ...row, nativeTitle: '分析速度' }, row, { ...row, suggestedTopic: '' },
   ]).map(r => r.proposedTitle);
-  assert.deepEqual(titles, ['0307|发布|部署工具', '0307|研究|速度', '0307|修复|连接', '0307|功能|对话摘要']);
-  assert.equal(previewTemplateRenames([row], { template: id })[0].proposedTitle, '对话摘要');
+  assert.deepEqual(titles, ['0307|发布|部署工具', '0307|研究|速度', '0307|修复|连接', '']);
+  assert.equal(previewTemplateRenames([row], { template: id })[0].proposedTitle, '');
+});
+
+test('preview reports real topic and formatted state without inventing placeholder topics', () => {
+  const id = '00000000-0000-0000-0000-000000000001';
+  const empty = { ...session, sessionId: id, canonicalTitle: id, nativeTitle: id, suggestedTopic: '' };
+  const blank = previewTemplateRenames([empty])[0];
+  assert.equal(blank.proposedTitle, '');
+  assert.equal(blank.hasRealTopic, false);
+  assert.equal(blank.alreadyFormatted, false);
+  assert.equal(previewTemplateRenames([empty], { template: '{MMDD}|{type}|{topic}' })[0].proposedTitle, '');
+
+  const topicOverride = previewTemplateRenames([empty], { overrides: { [id]: { topic: '性能' } } })[0];
+  assert.equal(topicOverride.hasRealTopic, true);
+  assert.equal(topicOverride.proposedTitle, '0307|功能|性能');
+  const titleOverride = previewTemplateRenames([empty], { overrides: { [id]: { customTitle: '自定义' } } })[0];
+  assert.equal(titleOverride.hasRealTopic, true);
+  assert.equal(titleOverride.proposedTitle, '自定义');
+
+  const formatted = previewTemplateRenames([{
+    ...empty, canonicalTitle: '0307|修复|搜索', suggestedTopic: '其他主题',
+  }])[0];
+  assert.equal(formatted.hasRealTopic, true);
+  assert.equal(formatted.alreadyFormatted, true);
+  assert.equal(formatted.proposedTitle, '0307|修复|搜索');
+  const malformed = previewTemplateRenames([{ ...empty, canonicalTitle: '0307|修复|' }])[0];
+  assert.equal(malformed.hasRealTopic, true);
+  assert.equal(malformed.alreadyFormatted, false);
+  const uuidOnly = previewTemplateRenames([{
+    ...empty, canonicalTitle: id, nativeTitle: '修复搜索', suggestedTopic: '',
+  }])[0];
+  assert.equal(uuidOnly.hasRealTopic, true);
+  assert.equal(uuidOnly.alreadyFormatted, false);
 });
 
 async function nativeFixture(t: test.TestContext) {

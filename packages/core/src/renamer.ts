@@ -198,20 +198,27 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
   const native = nativeWriters(options);
   return sessions.map(({ toolId, sessionId, nativeTitle, canonicalTitle, suggestedTopic, updatedAt }) => {
     const override = options.overrides?.[toolId + ':' + sessionId] ?? options.overrides?.[sessionId];
-    const title = [canonicalTitle, nativeTitle, suggestedTopic]
+    const cleaned = [canonicalTitle, nativeTitle, suggestedTopic]
       .map(value => value?.trim() === sessionId ? '' : value?.replace(UUID_RE, '').trim())
-      .find(Boolean) || '对话摘要';
+      .filter((value): value is string => !!value);
+    const title = cleaned.find(Boolean) || '对话摘要';
+    const hasRealTopic = !!(override?.customTitle?.trim() || override?.topic?.trim() || cleaned.length);
+    const canonical = canonicalTitle?.trim() ?? '';
+    const alreadyFormatted = canonical !== sessionId && /^\d{4}\|[^|]+\|.+$/.test(canonical);
     const formatted = /^\d{4}\|([^|]+)\|(.+)$/.exec(title);
     const fields = {
       MMDD: monthDay(updatedAt),
       type: override?.type?.trim() || formatted?.[1] || inferType(title),
       topic: override?.topic?.trim() || formatted?.[2] || cleanTopic(title),
     };
-    const proposedTitle = (override?.customTitle?.trim() ||
-      template.replace(/\{(MMDD|type|topic)\}/g, (_, key: keyof typeof fields) => fields[key]))
-      .replace(UUID_RE, '对话摘要');
+    const proposedTitle = hasRealTopic
+      ? (override?.customTitle?.trim() ||
+        template.replace(/\{(MMDD|type|topic)\}/g, (_, key: keyof typeof fields) => fields[key]))
+        .replace(UUID_RE, '').trim()
+      : '';
     return {
       toolId, sessionId, nativeTitle, currentCanonicalTitle: canonicalTitle, proposedTitle,
+      hasRealTopic, alreadyFormatted,
       willNativeRename: !!native[toolId],
     };
   });
