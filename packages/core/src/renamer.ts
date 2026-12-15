@@ -20,6 +20,7 @@ export interface RenameRequest {
 }
 
 type NativeRename = (sessionId: string, title: string) => Promise<void>;
+type RenameItem = { sessionId: string; title: string };
 
 export interface RenameBridges {
   antigravityRenameFn?: NativeRename;
@@ -86,6 +87,16 @@ async function checkFile(root: string, file: string) {
   }
 }
 
+async function checkFileEntry(file: string) {
+  try {
+    const stat = await lstat(file);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) throw new Error('Unsafe native session file');
+    return stat;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
 async function openIndex(root: string, name: string) {
   const file = path.join(root, name);
   if (!await checkFile(root, file)) return;
@@ -101,30 +112,45 @@ async function openIndex(root: string, name: string) {
   }
 }
 
-async function renameWorkBuddy(root: string, id: string, title: string) {
+async function renameWorkBuddyBatch(root: string, items: RenameItem[]) {
+  const results: Array<Error | undefined> = [];
   const db = await openIndex(root, 'workbuddy.db');
-  if (!db) throw new Error('WorkBuddy database missing');
+  if (!db) return items.map(() => new Error('WorkBuddy database missing'));
   try {
-    const result = db.prepare('UPDATE sessions SET title = ?, custom_title = ?, updated_at = ? WHERE id = ?')
-      .run(title, title, Date.now(), id);
-    if (result.changes === 0) throw new Error('WorkBuddy session not found');
+    const statement = db.prepare('UPDATE sessions SET title = ?, custom_title = ?, updated_at = ? WHERE id = ?');
+    const updatedAt = Date.now();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const item of items) {
+        const result = statement.run(item.title, item.title, updatedAt, item.sessionId);
+        results.push(result.changes === 0 ? new Error('WorkBuddy session not found') : undefined);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return results;
   } finally {
     db.close();
   }
 }
 
-async function renameCodex(root: string, id: string, title: string) {
+async function renameCodexBatch(root: string, items: RenameItem[]) {
   const file = path.join(root, 'session_index.jsonl');
   const stat = await checkFile(root, file);
-  const record = { id, thread_name: title, updated_at: new Date().toISOString() };
+  const updatedAt = new Date().toISOString();
   const handle = await open(file, stat ? 'a+' : 'ax+', 0o600);
   try {
-    // Keep a final unterminated JSON record intact. Append the separator and record in one write.
+    // Keep a final unterminated JSON record intact. Append the separator and records in one write.
     const last = Buffer.alloc(1);
     if (stat?.size) await handle.read(last, 0, 1, stat.size - 1);
     const separator = stat?.size && last[0] !== 10 ? '\n' : '';
-    const line = Buffer.from(separator + JSON.stringify(record) + '\n');
-    if ((await handle.write(line)).bytesWritten !== line.length) throw new Error('Incomplete Codex index write');
+    const lines = items.map((item, index) => (index === 0 ? separator : '') +
+      JSON.stringify({ id: item.sessionId, thread_name: item.title, updated_at: updatedAt }) + '\n');
+    const buffer = Buffer.from(lines.join(''));
+    if ((await handle.write(buffer)).bytesWritten !== buffer.length) throw new Error('Incomplete Codex index write');
+    return items.map(() => undefined) as Array<Error | undefined>;
   } finally {
     await handle.close();
   }
@@ -140,56 +166,137 @@ function encodePbtxtString(title: string) {
   return '"' + text + '"';
 }
 
-async function renameAntigravity(root: string, id: string, title: string) {
-  if (!/^[\w-][\w.-]*$/.test(id) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(id)) {
-    throw new Error('Invalid Antigravity session ID');
-  }
-  const dir = assertPathWithinAllowedRoots(path.join(root, 'annotations'), [root]);
-  await rejectSymlinkOrJunction(root);
-  try { await mkdir(dir, { mode: 0o700 }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  await rejectSymlinkOrJunction(dir);
-  const file = path.join(dir, id + '.pbtxt');
-  const stat = await checkFile(root, file);
-  const limit = 64 * 1024;
-  if (stat && stat.size > limit) throw new Error('Annotation exceeds 64 KB');
-  const before = stat ? await readFile(file, 'utf8') : '';
-  const quoted = encodePbtxtString(title);
-  const field = /^([ \t]*title[ \t]*:[ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')/m;
-  const eol = before.includes('\r\n') ? '\r\n' : '\n';
-  const after = field.test(before)
-    ? before.replace(field, (_, prefix) => prefix + quoted)
-    : 'title: ' + quoted + eol + before;
-  if (Buffer.byteLength(after) > limit) throw new Error('Annotation exceeds 64 KB');
-
-  const temp = file + '.' + randomUUID() + '.tmp';
-  const db = await openIndex(root, 'conversation_summaries.db');
-  try {
-    await writeFile(temp, after, { flag: 'wx', mode: 0o600 });
-    try {
-      // Leave the old annotation intact on SQL failure. Closing rolls back an uncommitted update.
-      db?.exec('BEGIN IMMEDIATE');
-      db?.prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?').run(title, id);
-      await rename(temp, file);
-    } catch (error) {
-      await unlink(temp);
-      throw error;
+async function renameAntigravityBatch(root: string, items: RenameItem[]) {
+  const results: Array<Error | undefined> = new Array(items.length);
+  const pending: number[] = [];
+  for (let index = 0; index < items.length; index++) {
+    const id = items[index].sessionId;
+    if (!/^[\w-][\w.-]*$/.test(id) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(id)) {
+      results[index] = new Error('Invalid Antigravity session ID');
+    } else {
+      pending.push(index);
     }
-    db?.exec('COMMIT');
+  }
+  if (!pending.length) return results;
+
+  let dir: string;
+  try {
+    dir = assertPathWithinAllowedRoots(path.join(root, 'annotations'), [root]);
+    await rejectSymlinkOrJunction(root);
+    try { await mkdir(dir, { mode: 0o700 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    await rejectSymlinkOrJunction(dir);
+  } catch (error) {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    for (const index of pending) results[index] ??= failure;
+    return results;
+  }
+
+  let db: DatabaseSync | undefined;
+  try {
+    db = await openIndex(root, 'conversation_summaries.db');
+  } catch (error) {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    for (const index of pending) results[index] ??= failure;
+    return results;
+  }
+
+  const limit = 64 * 1024;
+  type Staged = { index: number; id: string; title: string; file: string; temp: string };
+  const staged: Staged[] = [];
+  const failStaged = (error: unknown) => {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    for (const entry of staged) results[entry.index] ??= failure;
+    return results;
+  };
+
+  try {
+    // Stage annotations in parallel; the parent directory was verified above and IDs cannot contain separators.
+    const prepared = await Promise.all(pending.map(async (index): Promise<Staged | undefined> => {
+      const { sessionId: id, title } = items[index];
+      let temp: string | undefined;
+      try {
+        const file = path.join(dir, id + '.pbtxt');
+        const stat = await checkFileEntry(file);
+        if (stat && stat.size > limit) throw new Error('Annotation exceeds 64 KB');
+        const before = stat ? await readFile(file, 'utf8') : '';
+        const quoted = encodePbtxtString(title);
+        const field = /^([ \t]*title[ \t]*:[ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')/m;
+        const eol = before.includes('\r\n') ? '\r\n' : '\n';
+        const after = field.test(before)
+          ? before.replace(field, (_, prefix) => prefix + quoted)
+          : 'title: ' + quoted + eol + before;
+        if (Buffer.byteLength(after) > limit) throw new Error('Annotation exceeds 64 KB');
+
+        temp = file + '.' + randomUUID() + '.tmp';
+        await writeFile(temp, after, { flag: 'wx', mode: 0o600 });
+        return { index, id, title, file, temp };
+      } catch (error) {
+        if (temp) await unlink(temp).catch(() => undefined);
+        results[index] = error instanceof Error ? error : new Error(String(error));
+        return undefined;
+      }
+    }));
+    for (const entry of prepared) if (entry) staged.push(entry);
+    if (!staged.length) return results;
+
+    let inTransaction = false;
+    try {
+      if (db) {
+        db.exec('BEGIN IMMEDIATE');
+        inTransaction = true;
+      }
+      const update = db?.prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?');
+      for (const entry of staged) {
+        try {
+          if (db) db.exec('SAVEPOINT rename_item');
+          try {
+            // Leave the old annotation intact on SQL failure. Rolling back the savepoint undoes this item only.
+            update?.run(entry.title, entry.id);
+            await rename(entry.temp, entry.file);
+            if (db) db.exec('RELEASE rename_item');
+          } catch (error) {
+            if (db) db.exec('ROLLBACK TO rename_item; RELEASE rename_item');
+            throw error;
+          }
+        } catch (error) {
+          results[entry.index] = error instanceof Error ? error : new Error(String(error));
+          await unlink(entry.temp).catch(() => undefined);
+        }
+      }
+      if (db) {
+        db.exec('COMMIT');
+        inTransaction = false;
+      }
+    } catch (error) {
+      if (db && inTransaction) {
+        try { db.exec('ROLLBACK'); } catch { /* keep the original failure */ }
+      }
+      for (const entry of staged) await unlink(entry.temp).catch(() => undefined);
+      return failStaged(error);
+    }
   } finally {
     db?.close();
   }
+  return results;
 }
 
-function nativeWriters(bridges: RenameBridges): Partial<Record<ToolId, NativeRename>> {
+type RenameWriter = { single?: NativeRename; batch?: (items: RenameItem[]) => Promise<Array<Error | undefined>> };
+
+function nativeWriters(bridges: RenameBridges): Partial<Record<ToolId, RenameWriter>> {
   const { antigravity, codex, workbuddy } = bridges.toolRoots ?? {};
+  const antigravityBridgeFn = bridges.antigravityRenameFn ?? antigravityBridge();
   return {
-    antigravity: bridges.antigravityRenameFn ?? antigravityBridge() ??
-      (antigravity ? (id, title) => renameAntigravity(antigravity, id, title) : undefined),
-    codex: bridges.codexRenameFn ?? (codex ? (id, title) => renameCodex(codex, id, title) : undefined),
-    workbuddy: bridges.workbuddyRenameFn ??
-      (workbuddy && lstatSync(path.join(workbuddy, 'workbuddy.db'), { throwIfNoEntry: false })
-        ? (id, title) => renameWorkBuddy(workbuddy, id, title) : undefined),
+    antigravity: antigravityBridgeFn
+      ? { single: antigravityBridgeFn }
+      : antigravity ? { batch: items => renameAntigravityBatch(antigravity, items) } : undefined,
+    codex: bridges.codexRenameFn
+      ? { single: bridges.codexRenameFn }
+      : codex ? { batch: items => renameCodexBatch(codex, items) } : undefined,
+    workbuddy: bridges.workbuddyRenameFn
+      ? { single: bridges.workbuddyRenameFn }
+      : workbuddy && lstatSync(path.join(workbuddy, 'workbuddy.db'), { throwIfNoEntry: false })
+        ? { batch: items => renameWorkBuddyBatch(workbuddy, items) } : undefined,
   };
 }
 
@@ -225,29 +332,121 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
 }
 
 export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLedger, bridges: RenameBridges = {}) {
-  const native = nativeWriters(bridges);
-  const results: Array<Omit<RenameRequest, 'nativeTitle'> & { isLocalAlias: boolean; error?: string }> = [];
-  let nativeRenamed = 0, localAliased = 0, failed = 0;
-  for (const { toolId, sessionId, nativeTitle, newTitle } of requests) {
-    const rename = native[toolId];
-    const isLocalAlias = !rename;
-    const result = { toolId, sessionId, newTitle, isLocalAlias };
+  const writers = nativeWriters(bridges);
+  const errors = new Map<number, string>();
+  const succeeded: Array<{
+    index: number; toolId: ToolId; sessionId: string; nativeTitle: string; newTitle: string; isLocalAlias: boolean;
+  }> = [];
+  const grouped = new Map<ToolId, Array<{ index: number; req: RenameRequest; writer: RenameWriter }>>();
+  const local: Array<{ index: number; req: RenameRequest }> = [];
+
+  requests.forEach((req, index) => {
+    if (!req.newTitle.trim()) {
+      errors.set(index, 'Title cannot be empty');
+      return;
+    }
+    const writer = writers[req.toolId];
+    if (!writer) {
+      local.push({ index, req });
+      return;
+    }
+    const list = grouped.get(req.toolId) ?? [];
+    list.push({ index, req, writer });
+    grouped.set(req.toolId, list);
+  });
+
+  for (const { index, req } of local) {
+    succeeded.push({
+      index, toolId: req.toolId, sessionId: req.sessionId,
+      nativeTitle: req.nativeTitle, newTitle: req.newTitle, isLocalAlias: true,
+    });
+  }
+
+  for (const [toolId, list] of grouped) {
+    const writer = list[0].writer;
+    if (writer.single) {
+      for (const { index, req } of list) {
+        try {
+          await writer.single(req.sessionId, req.newTitle);
+          succeeded.push({
+            index, toolId, sessionId: req.sessionId,
+            nativeTitle: req.nativeTitle, newTitle: req.newTitle, isLocalAlias: false,
+          });
+        } catch (error) {
+          errors.set(index, error instanceof Error ? error.message : String(error));
+        }
+      }
+      continue;
+    }
     try {
-      if (!newTitle.trim()) throw new Error('Title cannot be empty');
-      if (rename) await rename(sessionId, newTitle);
-      const updatedAt = new Date().toISOString();
-      ledger.upsertSessionAlias({ toolId, sessionId, nativeTitle, canonicalTitle: newTitle, isLocalAlias, updatedAt });
-      ledger.recordLedger({
-        id: randomUUID(), opType: 'rename', itemId: toolId + ':' + sessionId,
-        sourcePath: nativeTitle, targetPath: newTitle, status: 'completed', createdAt: updatedAt,
+      const batchResults = await writer.batch!(list.map(({ req }) => ({
+        sessionId: req.sessionId, title: req.newTitle,
+      })));
+      list.forEach(({ index, req }, i) => {
+        const error = batchResults[i];
+        if (error) {
+          errors.set(index, error.message || String(error));
+          return;
+        }
+        succeeded.push({
+          index, toolId, sessionId: req.sessionId,
+          nativeTitle: req.nativeTitle, newTitle: req.newTitle, isLocalAlias: false,
+        });
       });
-      if (isLocalAlias) localAliased++;
-      else nativeRenamed++;
-      results.push(result);
     } catch (error) {
-      failed++;
-      results.push({ ...result, error: error instanceof Error ? error.message : String(error) });
+      const message = error instanceof Error ? error.message : String(error);
+      for (const { index } of list) errors.set(index, message);
     }
   }
+
+  const updatedAt = new Date().toISOString();
+  const records = succeeded.map(item => ({
+    item,
+    alias: {
+      toolId: item.toolId, sessionId: item.sessionId, nativeTitle: item.nativeTitle,
+      canonicalTitle: item.newTitle, isLocalAlias: item.isLocalAlias, updatedAt,
+    },
+    entry: {
+      id: randomUUID(), opType: 'rename' as const, itemId: item.toolId + ':' + item.sessionId,
+      sourcePath: item.nativeTitle, targetPath: item.newTitle, status: 'completed' as const, createdAt: updatedAt,
+    },
+  }));
+  const ledgered = new Set<number>();
+  try {
+    ledger.applySessionRenames(records);
+    for (const record of records) ledgered.add(record.item.index);
+  } catch {
+    // Keep other successes when one record cannot be written.
+    for (const record of records) {
+      try {
+        ledger.applySessionRenames([record]);
+        ledgered.add(record.item.index);
+      } catch (error) {
+        errors.set(record.item.index, error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
+
+  let nativeRenamed = 0, localAliased = 0, failed = 0;
+  const results: Array<Omit<RenameRequest, 'nativeTitle'> & { isLocalAlias: boolean; error?: string }> = [];
+  const succeededByIndex = new Map(succeeded.map(item => [item.index, item]));
+  requests.forEach((req, index) => {
+    const base = { toolId: req.toolId, sessionId: req.sessionId, newTitle: req.newTitle };
+    const error = errors.get(index);
+    if (error !== undefined) {
+      failed++;
+      results.push({ ...base, isLocalAlias: !writers[req.toolId], error });
+      return;
+    }
+    const item = succeededByIndex.get(index)!;
+    if (!ledgered.has(index)) {
+      failed++;
+      results.push({ ...base, isLocalAlias: item.isLocalAlias, error: 'Rename ledger write failed' });
+      return;
+    }
+    if (item.isLocalAlias) localAliased++;
+    else nativeRenamed++;
+    results.push({ ...base, isLocalAlias: item.isLocalAlias });
+  });
   return { nativeRenamed, localAliased, failed, results };
 }

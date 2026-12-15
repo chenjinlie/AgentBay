@@ -561,6 +561,25 @@ function applyCleanResult(r) {
   indexData(data);
   render();
 }
+function applyRenameResult(result) {
+  modal.close();
+  const stored = new Map((data?.sessions || []).map(s => [sessionKey(s), s]));
+  for (const row of result.results) {
+    if (row.error !== undefined) continue;
+    const key = row.toolId + ':' + row.sessionId;
+    const live = sessions?.get(key);
+    if (live) {
+      live.canonicalTitle = row.newTitle;
+      live.isLocalAlias = row.isLocalAlias;
+    }
+    const base = stored.get(key);
+    if (base) {
+      base.canonicalTitle = row.newTitle;
+      base.isLocalAlias = row.isLocalAlias;
+    }
+  }
+  render();
+}
 
 function trash(items) {
   run(async () => {
@@ -813,8 +832,8 @@ function previewRename(list, options) {
       if (!items.length) throw new Error('请先选择对话');
       if (items.some(item => !item.newTitle)) throw new Error('请填写新对话名');
       const result = await request('rename/apply', { items });
+      applyRenameResult(result);
       notice('已同步 ' + result.nativeRenamed + ' 个 · 本机改名 ' + result.localAliased + ' 个 · 失败 ' + result.failed + ' 个');
-      await scan();
     }), 'primary', !rows.length));
   }, '正在生成改名预览…');
 }

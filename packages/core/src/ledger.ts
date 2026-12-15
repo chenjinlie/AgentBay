@@ -97,6 +97,41 @@ export class AgentBayLedger {
       Number(record.isLocalAlias), record.updatedAt);
   }
 
+  applySessionRenames(records: Array<{ alias: SessionAliasRecord; entry: LedgerEntry }>): void {
+    if (!records.length) return;
+    const aliasStatement = this.db.prepare(`
+      INSERT INTO session_aliases
+        (tool_id, session_id, canonical_title, native_title, is_local_alias, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tool_id, session_id) DO UPDATE SET
+        canonical_title = excluded.canonical_title, native_title = excluded.native_title,
+        is_local_alias = excluded.is_local_alias, updated_at = excluded.updated_at
+    `);
+    const ledgerStatement = this.db.prepare(`
+      INSERT INTO operation_ledger
+        (id, op_type, item_id, source_path, target_path, sha256, status, error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        op_type = excluded.op_type, item_id = excluded.item_id, source_path = excluded.source_path,
+        target_path = excluded.target_path, sha256 = excluded.sha256, status = excluded.status,
+        error = excluded.error, created_at = excluded.created_at
+      WHERE operation_ledger.status = 'pending'
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { alias, entry } of records) {
+        aliasStatement.run(alias.toolId, alias.sessionId, alias.canonicalTitle, alias.nativeTitle,
+          Number(alias.isLocalAlias), alias.updatedAt);
+        ledgerStatement.run(entry.id, entry.opType, entry.itemId ?? null, entry.sourcePath,
+          entry.targetPath ?? null, entry.sha256 ?? null, entry.status, entry.error ?? null, entry.createdAt);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   getSessionAlias(toolId: ToolId, sessionId: string): SessionAliasRecord | undefined {
     const row = this.db.prepare('SELECT * FROM session_aliases WHERE tool_id = ? AND session_id = ?')
       .get(toolId, sessionId);
