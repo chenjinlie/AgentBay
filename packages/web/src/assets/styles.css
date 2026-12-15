@@ -159,18 +159,35 @@ header small {margin-top:1px}
 .tool>small {margin-top:16px}
 dialog {
   padding:24px;border:1px solid var(--line);border-radius:18px;color:var(--ink);
-  background:var(--paper);box-shadow:var(--float);width:min(500px,95vw);
+  background:var(--paper);box-shadow:var(--float);width:min(560px,95vw);
   overflow-wrap:anywhere;max-height:90vh;
 }
 dialog::backdrop {background:#0b162e45}
 dialog[open] {display:flex;flex-direction:column;gap:16px}
 dialog>* {flex-shrink:0}
 #drawer {
-  margin:0 0 0 auto;width:min(420px,100vw);height:100vh;max-height:none;
+  margin:0 0 0 auto;width:min(560px,94vw);height:100vh;max-height:none;
   max-width:100%;border-radius:0;animation:slide .22s ease-out;
 }
 @keyframes slide {from {transform:translateX(100%)}}
 #drawer .line button:not(.close) {flex:1;padding-inline:5px}
+#viewer {
+  width:min(1040px,92vw);height:min(86vh,900px);max-height:92vh;padding:24px 28px;
+}
+#viewer .preview {flex:1;min-height:0;overflow:auto}
+#viewer .preview img {width:auto;max-width:100%;max-height:100%;display:block;margin:auto;object-fit:contain}
+.file-card {
+  display:flex;align-items:center;gap:14px;padding:16px 18px;width:100%;
+  text-align:left;border-radius:14px;background:var(--bg);border:1px solid var(--line);
+  cursor:pointer;transition:border-color .16s,background .16s,box-shadow .16s;
+}
+.file-card:hover {border-color:var(--accent);background:var(--tint);box-shadow:0 4px 14px #2563eb12}
+.file-card strong {font-size:15px;color:var(--ink);display:block}
+.file-card small {margin-top:3px}
+.meta-list {display:flex;flex-direction:column;border-top:1px solid var(--line);flex:1;overflow:auto}
+.meta-row {display:flex;gap:14px;padding:12px 2px;border-bottom:1px solid var(--line);font-size:13px;align-items:flex-start}
+.meta-label {width:84px;flex:none;color:var(--muted)}
+.meta-value {flex:1;min-width:0;color:var(--ink);word-break:break-all}
 .preview,.details,pre {overflow:auto;flex-shrink:1;min-height:0;margin:0}
 .preview,pre {background:var(--bg);border-radius:10px;padding:16px}
 .preview {flex:1}

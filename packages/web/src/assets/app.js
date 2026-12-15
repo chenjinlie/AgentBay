@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const tools = { antigravity: 'Antigravity', codex: 'Codex', workbuddy: 'WorkBuddy' };
-const search = $('search'), drawer = $('drawer'), modal = $('modal');
+const search = $('search'), drawer = $('drawer'), modal = $('modal'), viewer = $('viewer');
 const modes = { projects: '按项目看', sessions: '按对话看', clean: '清理垃圾' };
 const sessionKey = s => s.toolId + ':' + s.sessionId;
 const titleOf = s => s.canonicalTitle && s.canonicalTitle !== s.sessionId
@@ -104,14 +104,14 @@ function notice(text, extra) {
 async function run(task, message = '正在处理…') {
   if (busy) return;
   busy = true;
-  const surfaces = [$('sidebar'), $('canvas'), $('batch'), drawer, modal];
+  const surfaces = [$('sidebar'), $('canvas'), $('batch'), drawer, modal, viewer];
   for (const node of surfaces) node.inert = true;
   search.disabled = $('scan').disabled = true;
   $('progress').hidden = false;
   $('progress').textContent = message;
   try { await task(); }
   catch (error) {
-    const target = modal.open ? modal : drawer.open ? drawer : null;
+    const target = modal.open ? modal : viewer.open ? viewer : drawer.open ? drawer : null;
     if (target) target.querySelector('.error').textContent = error.message;
     else notice(error.message);
   } finally {
@@ -156,6 +156,7 @@ function indexData(snapshot) {
 async function scan() {
   drawer.close();
   modal.close();
+  viewer.close();
   selected.clear();
   $('batch').hidden = true;
   $('actions').replaceChildren();
@@ -317,9 +318,32 @@ function documents(items) {
     button('下一页', () => { page++; render(); }, '', (page + 1) * limit >= rows.length)));
 }
 
+function fileTypeInfo(i) {
+  const name = filename(i);
+  if (i.isDirectoryGroup) return { label: '文件夹', ext: '', kind: 'folder' };
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+  const map = {
+    '.md': 'Markdown 文档', '.markdown': 'Markdown 文档', '.txt': '纯文本文件',
+    '.pdf': 'PDF 文档', '.doc': 'Word 文档', '.docx': 'Word 文档',
+    '.xls': 'Excel 表格', '.xlsx': 'Excel 表格', '.csv': 'CSV 表格',
+    '.ppt': 'PPT 演示文稿', '.pptx': 'PPT 演示文稿',
+    '.json': 'JSON 数据', '.yaml': 'YAML 配置', '.yml': 'YAML 配置', '.xml': 'XML 文档',
+    '.html': '网页文件', '.htm': '网页文件', '.css': '样式表',
+    '.js': 'JavaScript 脚本', '.mjs': 'JavaScript 脚本', '.cjs': 'JavaScript 脚本', '.jsx': 'React 脚本',
+    '.ts': 'TypeScript 文件', '.tsx': 'TypeScript 文件', '.py': 'Python 脚本',
+    '.sql': 'SQL 脚本', '.sh': 'Shell 脚本', '.ps1': 'PowerShell 脚本', '.vue': 'Vue 组件',
+    '.zip': '压缩包',
+    '.png': 'PNG 图片', '.jpg': 'JPG 图片', '.jpeg': 'JPG 图片', '.gif': 'GIF 图片', '.webp': 'WebP 图片', '.svg': 'SVG 矢量图',
+  };
+  const kind = /\.(png|gif|webp|jpe?g|svg)$/i.test(name) ? 'image' : 'file';
+  const base = map[ext] || (ext ? ext.slice(1).toUpperCase() + ' 文件' : '普通文件');
+  return { label: ext ? base + ' (' + ext + ')' : base, ext, kind };
+}
+
 function fileRow(i) {
   const name = filename(i);
-  const kind = i.isDirectoryGroup ? 'folder' : /\.(png|gif|webp|jpe?g)$/i.test(name) ? 'image' : 'file';
+  const type = fileTypeInfo(i);
   const session = sessions.get(sessionKey(i));
   const project = i.projectIds.map(id => projects.get(id)?.name).join('、');
   const owner = session && mode === 'projects' ? titleOf(session) :
@@ -332,10 +356,10 @@ function fileRow(i) {
   const status = i.locked ? ['使用中','muted'] : i.staleArchive ? ['原文件已更新','red'] :
     i.archived ? ['已归档','green'] : ['未归档','orange'];
   const input = selector([i], name);
-  const row = box('card line row', input, box('tile ' + kind, icon(kind)), info,
+  const row = box('card line row', input, box('tile ' + type.kind, icon(type.kind)), info,
     span(bytes(i.sizeBytes), 'size'), span(status[0], 'badge ' + status[1]),
-    button('打开', () => preview(i)));
-  row.onclick = event => { if (!event.target.closest('input,button')) preview(i); };
+    button('查看', () => inspect(i)));
+  row.onclick = event => { if (!event.target.closest('input,button')) inspect(i); };
   return row;
 }
 
@@ -344,7 +368,7 @@ function closeButton(dialog) {
   b.setAttribute('aria-label', '关闭');
   return b;
 }
-for (const d of [modal, drawer]) {
+for (const d of [modal, drawer, viewer]) {
   d.oncancel = event => { if (busy) event.preventDefault(); };
   d.onclick = e => {
     const r = d.getBoundingClientRect();
@@ -358,19 +382,65 @@ function popup(title, ...children) {
   modal.replaceChildren(box('line', h, closeButton(modal)), ...children, box('error'));
   if (!modal.open) modal.showModal();
 }
-function preview(i) {
-  const url = 'items/' + encodeURIComponent(i.itemId);
-  const open = reveal => run(() => request(url + '/open', { reveal }), '正在打开…');
-  const h = el('h2', 'grow', filename(i));
+function inspect(i) {
+  const name = filename(i);
+  const type = fileTypeInfo(i);
+  const session = i.sessionId ? sessions.get(sessionKey(i)) : undefined;
+  const projectNames = i.projectIds.map(id => projects.get(id)?.name).filter(Boolean).join('、') || '未归类文档';
+  const statusText = i.locked ? '使用中（会话进行中，暂不可归档或删除）' : i.staleArchive ? '原文件已更新' :
+    i.archived ? '已归档' : '未归档';
+  const openLocal = reveal => run(() => request('items/' + encodeURIComponent(i.itemId) + '/open', { reveal }), '正在打开…');
+  const h = el('h2', 'grow clip', name);
   h.id = 'filename';
-  const body = box('preview', '正在读取…');
-  drawer.replaceChildren(box('line', h, closeButton(drawer)),
-    box('line meta', badge(i.toolId), bytes(i.sizeBytes)),
-    box('line', button('用本机软件打开', () => open(false), 'primary'),
-      button('打开所在文件夹', () => open(true))), box('error'), body,
-    box('line', button('归档此文档', () => archive([i]), '', i.locked),
+
+  const card = el('button', 'file-card',
+    box('tile ' + type.kind, icon(type.kind)),
+    box('grow', el('strong', 'clip', name), el('small', '', type.label + ' · ' + bytes(i.sizeBytes))),
+    span('点击预览', 'badge'));
+  card.type = 'button';
+  card.onclick = () => openPreview(i);
+
+  const meta = box('meta-list',
+    ...[
+      ['文件名称', name],
+      ['文件类型', type.label + (i.isDirectoryGroup ? ' · 共 ' + i.fileCount + ' 个文件' : '')],
+      ['文件大小', bytes(i.sizeBytes)],
+      ['归档状态', statusText],
+      ['来源工具', tools[i.toolId]],
+      ['所属项目', projectNames],
+      ['所属对话', session ? titleOf(session) : '未关联对话'],
+      ['所在位置', i.displayPath],
+    ].map(([label, value]) => box('meta-row', span(label, 'meta-label'), span(value, 'meta-value'))));
+
+  drawer.replaceChildren(
+    box('line', h, closeButton(drawer)),
+    card,
+    box('line',
+      button('预览文件内容', () => openPreview(i), 'primary'),
+      button('用本机软件打开', () => openLocal(false)),
+      button('打开所在文件夹', () => openLocal(true))),
+    box('error'),
+    meta,
+    box('line',
+      button('归档此文档', () => archive([i]), '', i.locked),
       button('删除（移入回收站）', () => trash([i]), 'danger', i.locked)));
   drawer.showModal();
+}
+function openPreview(i) {
+  const url = 'items/' + encodeURIComponent(i.itemId);
+  const type = fileTypeInfo(i);
+  const openLocal = reveal => run(() => request(url + '/open', { reveal }), '正在打开…');
+  const h = el('h2', 'grow clip', filename(i));
+  h.id = 'viewerTitle';
+  const body = box('preview', '正在读取预览…');
+  viewer.replaceChildren(
+    box('line', h, span(type.label, 'badge'), span(bytes(i.sizeBytes), 'size'),
+      button('用本机软件打开', () => openLocal(false), 'primary'),
+      button('打开所在文件夹', () => openLocal(true)),
+      closeButton(viewer)),
+    box('error'),
+    body);
+  viewer.showModal();
   request(url + '/preview').then(result => {
     if (!body.isConnected) return;
     body.replaceChildren();
@@ -428,7 +498,7 @@ function cleanup() {
     const rows = el('details');
     rows.append(el('summary', '', count(list) + ' 个文件 · ' + bytes(size(list))));
     for (const i of list) {
-      const b = button(i.displayPath, () => preview(i), 'plain clip grow');
+      const b = button(i.displayPath, () => inspect(i), 'plain clip grow');
       b.title = i.displayPath;
       rows.append(box('line', selector([i], i.displayPath), b, span(i.locked ? '使用中' : bytes(i.sizeBytes))));
     }
