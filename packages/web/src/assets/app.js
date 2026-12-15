@@ -123,11 +123,11 @@ async function run(task, message = '正在处理…') {
 }
 
 function isDocument(item) {
-  if (backup(item) || /^(state|cache|logs?|telemetry|database|config|settings)/i.test(item.category)) return false;
-  if (item.sessionId || item.unarchivedWarning || item.archived) return true;
-  if (/(^|\/)(brain|sessions|attachments|plans|generated_images|visualizations|artifact-index|file-history|workspace|artifacts|outputs)(\/|$)/i.test(item.displayPath)) return true;
-  if (item.category !== 'unknown') return true;
-  return /\.(md|markdown|txt|pdf|docx?|xlsx?|pptx?|csv|jsonl?|ya?ml|xml|html?|css|[jt]sx?|py|sql|sh|ps1|rs|go|java|cpp|vue|png|jpe?g|gif|webp|svg|zip)$/i.test(item.displayPath);
+  if (backup(item) || /^(state|cache|logs?|telemetry|database|config|settings|sessions|crashes|temp|runtime|plugins|identity)$/i.test(item.category)) return false;
+  if (/(^|\/)(\.system_generated|browser_sandbox|\.user_uploaded|file-history|blobs|node_modules|changes-detail|changes-index|artifact-index|tasks|conversations|archived_sessions|presence|__workbuddy_cli_[^/]*)(\/|$)/i.test(item.displayPath)) return false;
+  if (/(^|\/)(step_\d+(_hud)?\.(json|txt|png)|.*\.metadata\.json|.*\.resolved(\.\d+)?|.*\.(pb|bin|jsonl|lock|sqlite|db|wal|shm))$/i.test(item.displayPath)) return false;
+  if (item.isDirectoryGroup) return true;
+  return /\.(md|markdown|txt|pdf|docx?|xlsx?|pptx?|csv|html?|json|ya?ml|xml|sql|py|[jt]sx?|css|vue|sh|ps1|png|jpe?g|gif|webp|svg|zip)$/i.test(item.displayPath);
 }
 
 function indexData(snapshot) {
@@ -188,7 +188,11 @@ function navigate(next, id = '') {
 
 function navigation() {
   const allSessions = [...sessions.values()];
-  const counts = { projects: projects.size - 1, sessions: allSessions.filter(s => s.docs.length).length,
+  const visibleProjects = [...projects.values()].filter(p =>
+    p.projectId !== 'unclaimed' && (p.docs.length > 0 || scope === p.projectId)
+  );
+  const unclaimed = projects.get('unclaimed');
+  const counts = { projects: visibleProjects.length, sessions: allSessions.filter(s => s.docs.length).length,
     clean: bytes(size(garbage)) };
   $('modes').replaceChildren(...Object.entries(modes).map(([id, name]) => {
     const b = button(icon(id), () => navigate(id), mode === id ? 'active' : '');
@@ -210,7 +214,10 @@ function navigation() {
   if (mode === 'projects') {
     filters.append('项目列表 · 共 ' + count(docs) + ' 份文档');
     choice('', '全部项目', docs);
-    for (const p of projects.values()) choice(p.projectId, p.name, p.docs);
+    for (const p of visibleProjects) choice(p.projectId, p.name, p.docs);
+    if (unclaimed && (unclaimed.docs.length > 0 || scope === 'unclaimed')) {
+      choice(unclaimed.projectId, unclaimed.name, unclaimed.docs);
+    }
   } else if (mode === 'sessions') {
     const chips = box('chips');
     for (const [id, name] of Object.entries({ '': '全部', ...tools })) {
