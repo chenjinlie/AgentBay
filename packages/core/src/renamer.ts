@@ -105,8 +105,8 @@ async function renameWorkBuddy(root: string, id: string, title: string) {
   const db = await openIndex(root, 'workbuddy.db');
   if (!db) throw new Error('WorkBuddy database missing');
   try {
-    const result = db.prepare('UPDATE sessions SET custom_title = ?, updated_at = ? WHERE id = ?')
-      .run(title, Date.now(), id);
+    const result = db.prepare('UPDATE sessions SET title = ?, custom_title = ?, updated_at = ? WHERE id = ?')
+      .run(title, title, Date.now(), id);
     if (result.changes === 0) throw new Error('WorkBuddy session not found');
   } finally {
     db.close();

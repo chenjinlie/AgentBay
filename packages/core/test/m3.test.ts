@@ -95,20 +95,21 @@ async function nativeFixture(t: test.TestContext) {
   return { root, ledger };
 }
 
-test('WorkBuddy sync updates custom_title and timestamp, and rejects missing sessions', async t => {
+test('WorkBuddy sync updates title, custom_title and timestamp, and rejects missing sessions', async t => {
   const { root, ledger } = await nativeFixture(t);
   const request = { ...session, toolId: 'workbuddy' as const, newTitle: '更新标题' };
   const options = { toolRoots: { workbuddy: root } };
   assert.equal(previewTemplateRenames([request], options)[0].willNativeRename, false);
   const db = new DatabaseSync(path.join(root, 'workbuddy.db'));
   try {
-    db.exec("CREATE TABLE sessions(id TEXT, custom_title TEXT, updated_at INTEGER); INSERT INTO sessions VALUES('demo', '', 0)");
+    db.exec("CREATE TABLE sessions(id TEXT, title TEXT, custom_title TEXT, updated_at INTEGER); INSERT INTO sessions VALUES('demo', '旧标题', '', 0)");
     assert.equal(previewTemplateRenames([request], options)[0].willNativeRename, true);
     const start = Date.now();
     const result = await applyRenames([request, { ...request, sessionId: 'missing' }], ledger, options);
     assert.deepEqual([result.nativeRenamed, result.failed, result.localAliased], [1, 1, 0]);
     assert.equal(ledger.listSessionAliases().length, 1);
-    const row = db.prepare('SELECT custom_title, updated_at FROM sessions').get()!;
+    const row = db.prepare('SELECT title, custom_title, updated_at FROM sessions').get()!;
+    assert.equal(row.title, request.newTitle);
     assert.equal(row.custom_title, request.newTitle);
     assert.ok(Number(row.updated_at) >= start);
     const calls: string[] = [];
