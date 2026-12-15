@@ -64,7 +64,7 @@ test('scan skips linked directories and honors archive records when warning abou
   const { add, scan, ledger, homeDir } = await fixture(t);
   const artifact = await add('antigravity/brain/alpha/task.md', 'notes');
   await add('codex/sessions/bravo.jsonl');
-  await add('workbuddy/workspace/example/sessions/charlie.json');
+  await add('workbuddy/workspace/example/sessions/3f2a0c4e-1b7d-4a52-9c8e-2d5f6a7b8c9d.json');
   await add('outside/private.txt');
   await symlink(path.join(homeDir, 'outside'), path.join(homeDir, 'codex', 'cache'),
     process.platform === 'win32' ? 'junction' : 'dir');
@@ -217,7 +217,8 @@ test('project and title search span tools without exposing workspace paths', asy
   const { add, scan, homeDir } = await fixture(t);
   const workspaces = ['shared', 'second'].map(name => path.join(homeDir, name));
   for (const tool of tools) {
-    await add(tool + '/sessions/same.json', JSON.stringify({ workspaces, nativeTitle: 'Release notes', canonicalTitle: 'Milestone' }));
+    await add(tool + '/sessions/3f2a0c4e-1b7d-4a52-9c8e-2d5f6a7b8c9d.json',
+      JSON.stringify({ workspaces, nativeTitle: 'Release notes', canonicalTitle: 'Milestone' }));
   }
   const snapshot = await scan();
   assert.equal(snapshot.projects.length, 2);

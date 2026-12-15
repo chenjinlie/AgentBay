@@ -176,7 +176,11 @@ function inferSession(rel: string, tool: ToolId): string | undefined {
   // Without stripping those suffixes the trailing UUID is never matched and every file becomes its own session.
   const name = tool === 'antigravity' ? match[1].replace(/\.(?:db|sqlite)(?:-(?:shm|wal|journal))?$/i, '') : match[1];
   const stem = name.replace(/\.(?:jsonl?|pb|bin|md)$/i, '');
-  return stem.match(/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i)?.[0] ?? stem;
+  const id = stem.match(/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i)?.[0];
+  // WorkBuddy session ids are UUIDs stored in workbuddy.db. Loose files under sessions/
+  // (gc_*.json, *.sqlite-wal, numeric leftovers) are not sessions and cannot be renamed.
+  if (!id && tool === 'workbuddy') return undefined;
+  return id ?? stem;
 }
 
 const activeWindow = 300_000;

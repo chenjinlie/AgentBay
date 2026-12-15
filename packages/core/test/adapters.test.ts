@@ -347,3 +347,20 @@ test('other tools keep their session identity when a name ends in a database suf
   const { sessions } = await scan();
   assert.deepEqual(sessions.map(s => s.sessionId), ['rollout-demo.db']);
 });
+
+test('WorkBuddy ignores loose files under sessions folders and only derives UUID sessions', async t => {
+  const { scan, add, db } = await fixture(t);
+  const id = '01e931a2-b08d-46f0-8d2f-48bac93d3806';
+  db('wb/workbuddy.db', [
+    'CREATE TABLE sessions(id, title, custom_title, cwd)',
+    `INSERT INTO sessions VALUES ('${id}', '真实会话', '', '')`,
+  ].join(';'));
+  await add('wb/sessions/12232.json', '{"title":"loose"}');
+  await add('wb/workspace/sessions/gc_config.json', '{}');
+  await add('wb/workspace/sessions/gc_index.sqlite-wal', '');
+  await add(`wb/workspace/sessions/${id}/notes.md`, '# 会话工作区');
+  const { sessions, items } = await scan();
+  assert.deepEqual(sessions.map(s => s.sessionId), [id]);
+  assert.equal(sessions[0].nativeTitle, '真实会话');
+  assert.equal(items.find(i => i.displayPath === 'sessions/12232.json')?.sessionId, undefined);
+});

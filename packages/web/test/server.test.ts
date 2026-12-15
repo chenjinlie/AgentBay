@@ -303,7 +303,7 @@ test('project target, verified archive, history and rescan', async t => {
   const rulesDir = path.join(homeDir, 'rules');
   const root = path.join(homeDir, 'workbuddy');
   const archiveTargetDir = path.join(homeDir, 'exports');
-  const source = path.join(root, 'workspace', 'demo', 'sessions', 'report.md');
+  const source = path.join(root, 'workspace', 'demo', 'sessions', '3f2a0c4e-1b7d-4a52-9c8e-2d5f6a7b8c9d', 'report.md');
   await mkdir(path.dirname(source), { recursive: true });
   await writeFile(source, 'report');
   await mkdir(rulesDir);
@@ -509,18 +509,19 @@ test('batch rename disambiguates matching session IDs across tools and rejects a
     await app.close();
     await rm(homeDir, { recursive: true, force: true });
   });
+  const sharedId = '3f2a0c4e-1b7d-4a52-9c8e-2d5f6a7b8c9d';
   for (const tool of ['.codex', '.workbuddy']) {
     const dir = path.join(homeDir, tool, 'sessions');
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, 'shared.jsonl'), '{}');
+    await writeFile(path.join(dir, sharedId + '.jsonl'), '{}');
   }
   const post = (url: string, payload: Record<string, unknown>) =>
     app.inject({ url, headers, method: 'POST', payload });
   await post('/api/scan', {});
-  const items = ['codex', 'workbuddy'].map(toolId => ({ toolId, sessionId: 'shared', newTitle: toolId }));
-  const preview = await post('/api/rename/preview', { sessionIds: ['workbuddy:shared'] });
+  const items = ['codex', 'workbuddy'].map(toolId => ({ toolId, sessionId: sharedId, newTitle: toolId }));
+  const preview = await post('/api/rename/preview', { sessionIds: ['workbuddy:' + sharedId] });
   assert.deepEqual(preview.json().map((r: { toolId: string }) => r.toolId), ['workbuddy']);
-  for (const invalid of [[{ sessionId: 'shared', newTitle: 'ambiguous' }], [items[0], items[0]]]) {
+  for (const invalid of [[{ sessionId: sharedId, newTitle: 'ambiguous' }], [items[0], items[0]]]) {
     assert.equal((await post('/api/rename/apply', { items: invalid })).statusCode, 400);
   }
   assert.deepEqual(calls, []);
