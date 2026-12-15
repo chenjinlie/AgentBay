@@ -323,3 +323,27 @@ test('local scans ignore tool roots, linked directories, dotfiles, generated tre
   ledger.removeScanDir(dir);
   assert.equal((await scan()).items.length, 0);
 });
+
+test('Antigravity groups a conversation database with its sidecars under one session', async t => {
+  const { scan, add, db } = await fixture(t);
+  const id = '01e931a2-b08d-46f0-8d2f-48bac93d3806';
+  await add(`ag/conversations/${id}.db`, '');
+  await add(`ag/conversations/${id}.db-shm`, '');
+  await add(`ag/conversations/${id}.db-wal`, '');
+  db('ag/conversation_summaries.db', [
+    'CREATE TABLE conversation_summaries(conversation_id, title, preview, workspace_uris)',
+    'CREATE TABLE conversations_fts(conversation_id, title, workspace, project)',
+    `INSERT INTO conversations_fts VALUES ('${id}', '索引标题', '', '')`,
+  ].join(';'));
+  const { sessions, items } = await scan();
+  assert.deepEqual(sessions.map(s => s.sessionId), [id]);
+  assert.equal(sessions[0].nativeTitle, '索引标题');
+  assert.equal(items.filter(item => item.sessionId === id).length, 3);
+});
+
+test('other tools keep their session identity when a name ends in a database suffix', async t => {
+  const { scan, add } = await fixture(t);
+  await add('cx/sessions/rollout-demo.db', '{"type":"session_meta"}');
+  const { sessions } = await scan();
+  assert.deepEqual(sessions.map(s => s.sessionId), ['rollout-demo.db']);
+});

@@ -172,7 +172,10 @@ function inferSession(rel: string, tool: ToolId): string | undefined {
   }
   const match = rel.match(/(?:^|\/)(?:brain|sessions|conversations|archived_sessions)\/(?:\d{4}\/\d{2}\/\d{2}\/)?([^/]+)/i);
   if (!match) return undefined;
-  const stem = match[1].replace(/\.(?:jsonl?|pb|bin|md)$/i, '');
+  // Antigravity stores one SQLite database per conversation plus its -shm/-wal sidecars.
+  // Without stripping those suffixes the trailing UUID is never matched and every file becomes its own session.
+  const name = tool === 'antigravity' ? match[1].replace(/\.(?:db|sqlite)(?:-(?:shm|wal|journal))?$/i, '') : match[1];
+  const stem = name.replace(/\.(?:jsonl?|pb|bin|md)$/i, '');
   return stem.match(/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i)?.[0] ?? stem;
 }
 
