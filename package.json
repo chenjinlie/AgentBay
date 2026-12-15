@@ -1,6 +1,23 @@
 {
   "name": "agentbay",
   "version": "0.1.0",
+  "description": "Local-first Node 24 Web + MCP workspace organizer for Antigravity, Codex, and WorkBuddy — safe cleanup, SHA-256 artifact archiving, native title sync, and handoff cards.",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/chenjinlie/AgentBay#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chenjinlie/AgentBay.git"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "codex",
+    "antigravity",
+    "workbuddy",
+    "workspace-organizer",
+    "local-first",
+    "nodejs"
+  ],
   "private": true,
   "type": "module",
   "bin": {

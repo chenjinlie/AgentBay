@@ -164,6 +164,30 @@ test('offline Antigravity sync preserves annotation fields, escapes bytes and up
   } finally { db.close(); }
 });
 
+test('Antigravity deferred commit failure restores existing annotations and removes new ones', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const dir = path.join(root, 'annotations');
+  await mkdir(dir);
+  const original = 'pinned: true\r\ntitle: "old"\r\n';
+  await writeFile(path.join(dir, 'demo.pbtxt'), original);
+  const db = new DatabaseSync(path.join(root, 'conversation_summaries.db'));
+  try {
+    // Both UPDATEs and savepoints succeed. The foreign key is checked only at COMMIT.
+    db.exec("CREATE TABLE titles(value TEXT PRIMARY KEY); INSERT INTO titles VALUES('old');" +
+      "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT REFERENCES titles(value) DEFERRABLE INITIALLY DEFERRED);" +
+      "INSERT INTO conversation_summaries VALUES('demo','old'),('second','old')");
+    const request = { ...session, toolId: 'antigravity' as const, newTitle: 'new' };
+    const result = await applyRenames([request, { ...request, sessionId: 'second' }], ledger,
+      { toolRoots: { antigravity: root } });
+    assert.equal(result.failed, 2);
+    assert.match(result.results[0].error!, /FOREIGN KEY/i);
+    assert.equal(await readFile(path.join(dir, 'demo.pbtxt'), 'utf8'), original);
+    assert.deepEqual(await readdir(dir), ['demo.pbtxt']);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM conversation_summaries WHERE title='old'").get()?.n, 2);
+    assert.deepEqual(ledger.listSessionAliases(), []);
+  } finally { db.close(); }
+});
+
 test('native rename rejects traversal and linked destinations', async t => {
   const { root, ledger } = await nativeFixture(t);
   const outside = path.join(root, 'outside');
@@ -246,16 +270,61 @@ test('Antigravity environment bridge updates annotations and reports HTTP failur
   });
   process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:12345';
   process.env.ANTIGRAVITY_CSRF_TOKEN = 'fixture';
-  const mock = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 200 }));
+  const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({}));
   const request = { ...session, toolId: 'antigravity' as const, newTitle: '新标题' };
   assert.equal(previewTemplateRenames([request])[0].willNativeRename, true);
   assert.equal((await applyRenames([request], ledger)).nativeRenamed, 1);
   const [url, init] = mock.mock.calls[0].arguments;
-  assert.equal(url, 'http://localhost:12345/product.v1.ConversationService/UpdateConversation');
+  assert.equal(url, 'http://localhost:12345/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations');
   assert.equal(init.method, 'POST');
   assert.equal(new Headers(init.headers).get('X-Codeium-Csrf-Token'), 'fixture');
-  assert.deepEqual(JSON.parse(init.body), { conversationId: 'demo', annotations: { title: '新标题' } });
+  assert.deepEqual(JSON.parse(init.body), { cascadeIds: ['demo'], annotations: { title: '新标题' }, mergeAnnotations: true });
+  mock.mock.mockImplementation(async () => new Response('<html>fallback</html>'));
+  assert.equal((await applyRenames([{ ...request, newTitle: '失败' }], ledger)).failed, 1);
   mock.mock.mockImplementation(async () => new Response(null, { status: 403 }));
   assert.equal((await applyRenames([{ ...request, newTitle: '失败' }], ledger)).failed, 1);
   assert.equal(ledger.getSessionAlias('antigravity', 'demo')?.canonicalTitle, '新标题');
+});
+
+test('Codex updates current state, preserves prompts and excludes missing threads from JSONL', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const db = new DatabaseSync(path.join(root, 'state_5.sqlite'));
+  try {
+    db.exec("CREATE TABLE threads(id PRIMARY KEY, name, title); INSERT INTO threads VALUES ('demo','old','old'),('other',NULL,'prompt')");
+    const result = await applyRenames(['demo', 'other', 'missing'].map(sessionId =>
+      ({ ...session, sessionId, newTitle: '新标题' })), ledger, { toolRoots: { codex: root } });
+    assert.equal(result.nativeRenamed, 2);
+    assert.equal(result.failed, 1);
+    assert.deepEqual(db.prepare('SELECT name,title FROM threads ORDER BY id').all().map(r => [r.name,r.title]),
+      [['新标题','新标题'],['新标题','prompt']]);
+    assert.doesNotMatch(await readFile(path.join(root, 'session_index.jsonl'), 'utf8'), /missing/);
+  } finally { db.close(); }
+});
+
+test('Codex rolls back the appended index if the state database cannot commit', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const db = new DatabaseSync(path.join(root, 'state_5.sqlite'));
+  try {
+    db.exec("CREATE TABLE allowed(title PRIMARY KEY); INSERT INTO allowed VALUES ('old');" +
+      "CREATE TABLE threads(id PRIMARY KEY, title REFERENCES allowed(title) DEFERRABLE INITIALLY DEFERRED);" +
+      "INSERT INTO threads VALUES ('demo','old')");
+    const file = path.join(root, 'session_index.jsonl');
+    await writeFile(file, 'original');
+    const result = await applyRenames([{ ...session, newTitle: 'invalid' }], ledger, { toolRoots: { codex: root } });
+    assert.equal(result.failed, 1);
+    assert.equal(db.prepare('SELECT title FROM threads').get()?.title, 'old');
+    assert.equal(await readFile(file, 'utf8'), 'original');
+  } finally { db.close(); }
+});
+
+test('modern Antigravity requires a running native service instead of reporting offline success', async t => {
+  const { root, ledger } = await nativeFixture(t);
+  const db = new DatabaseSync(path.join(root, 'conversation_summaries.db'));
+  db.exec('CREATE TABLE conversation_summaries(conversation_id, title, raw_summary)');
+  db.close();
+  const result = await applyRenames([{ ...session, toolId: 'antigravity', newTitle: 'test' }], ledger,
+    { toolRoots: { antigravity: root } });
+  assert.equal(result.failed, 1);
+  assert.equal(result.results[0].error, 'Antigravity service required');
+  assert.deepEqual(await readdir(path.join(root, 'annotations')), []);
 });

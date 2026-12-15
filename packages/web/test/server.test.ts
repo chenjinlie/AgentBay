@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rename, symlink, rm, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -429,8 +430,9 @@ test('injected native rename keeps the original title searchable', async t => {
   const root = path.join(homeDir, 'codex');
   const rootOverrides = { codex: root, workbuddy: path.join(homeDir, 'wb'), antigravity: path.join(homeDir, 'ag') };
   const calls: string[][] = [];
+  const ledgerDbPath = path.join(homeDir, 'history.sqlite');
   const { app } = createServer({
-    token, homeDir, rootOverrides, ledgerDbPath: ':memory:',
+    token, homeDir, rootOverrides, ledgerDbPath,
     codexRenameFn: async (id, title) => { calls.push([id, title]); },
   });
   t.after(async () => {
@@ -455,6 +457,17 @@ test('injected native rename keeps the original title searchable', async t => {
   assert.equal(session.canonicalTitle, 'Updated');
   assert.equal(session.nativeTitle, 'Original');
   assert.equal(session.isLocalAlias, false);
+  const again = await post('/api/rename/apply', { items: [{ sessionId: row.sessionId, newTitle: 'Final' }] });
+  assert.equal(again.nativeRenamed, 1);
+  const db = new DatabaseSync(ledgerDbPath, { readOnly: true });
+  try {
+    const history = db.prepare("SELECT source_path, target_path FROM operation_ledger WHERE op_type = 'rename' ORDER BY rowid").all();
+    assert.deepEqual(history.map(r => [r.source_path, r.target_path]), [['Original', 'Updated'], ['Updated', 'Final']]);
+  } finally {
+    db.close();
+  }
+  const [latest] = (await app.inject({ url: '/api/search?q=Original', headers })).json().sessions;
+  assert.equal(latest.canonicalTitle, 'Final');
 });
 
 test('authenticated directory registration, verified archive cleanup and removal refresh the snapshot', async t => {
@@ -545,4 +558,55 @@ test('batch rename disambiguates matching session IDs across tools and rejects a
   assert.deepEqual(calls, []);
   assert.equal((await post('/api/rename/apply', { items })).json().nativeRenamed, 2);
   assert.deepEqual(calls, ['codex:codex', 'workbuddy:workbuddy']);
+});
+
+test('AI suggestions use scanned answers and documents only and never apply changes', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-ai-'));
+  const root = path.join(homeDir, 'codex');
+  const rootOverrides = { codex: root, workbuddy: path.join(homeDir, 'wb'), antigravity: path.join(homeDir, 'ag') };
+  await mkdir(path.join(root, 'sessions'), { recursive: true });
+  await writeFile(path.join(root, 'sessions', 'demo.jsonl'), [
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'private question' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer example' }] } },
+  ].map(r => JSON.stringify(r)).join('\n'));
+  const dir = path.join(homeDir, 'project');
+  await mkdir(dir);
+  await writeFile(path.join(dir, 'report.md'), 'report example');
+  await writeFile(path.join(dir, 'source.ts'), 'private code');
+  const env = { AGENTBAY_AI_BASE_URL: 'http://127.0.0.1:12345/v1', AGENTBAY_AI_MODEL: 'fixture', AGENTBAY_AI_API_KEY: 'dummy' };
+  const original = { ...process.env };
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const key of Object.keys(env)) {
+      if (original[key] === undefined) delete process.env[key];
+      else process.env[key] = original[key];
+    }
+  });
+  const sent: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    const text = JSON.parse(String(init.body)).messages[1].content;
+    sent.push(text);
+    const result = text.includes('answer example') ? { type: '修复', topic: '连续改名' } : { decision: 'keep', reason: '完整报告' };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] });
+  });
+  const { app } = createServer({ token, homeDir, rootOverrides, ledgerDbPath: ':memory:', allowedArchiveRoots: [homeDir] });
+  t.after(async () => { await app.close(); await rm(homeDir, { recursive: true, force: true }); });
+  const post = async (url: string, payload: Record<string, unknown>) => {
+    const response = await app.inject({ method: 'POST', url, headers, payload });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  await post('/api/scan', {});
+  await post('/api/scan-dirs', { dirPath: dir });
+  const scan = await post('/api/scan', {});
+  const files = scan.items.filter((i: {toolId: string}) => i.toolId === 'workspace');
+  assert.equal(files.length, 2);
+  assert.deepEqual(sent, []);
+  const [row] = await post('/api/ai/suggest', { task: 'title', ids: ['codex:demo'] });
+  assert.match(row.title, /修复\|连续改名$/);
+  const suggestions = await post('/api/ai/suggest', { task: 'archive', ids: files.map((i: {itemId:string}) => i.itemId), projectId: files[0].projectIds[0] });
+  assert.equal(suggestions.filter((r: {decision:string}) => r.decision === 'keep').length, 1);
+  assert.equal(sent.length, 2);
+  assert.doesNotMatch(sent.join(''), /private question|private code/);
+  assert.deepEqual((await app.inject({ url: '/api/ledger', headers })).json().entries, []);
 });

@@ -171,14 +171,42 @@ test('trash failure stops the batch without deleting any source', async t => {
       throw new Error('trash unavailable');
     },
   });
-  assert.deepEqual(statuses(), ['failed']);
-  assert.deepEqual(calls.map(paths => paths.length), [2, 1]);
-  assert.equal(result.failedCount, 1);
-  assert.equal(result.skippedCount, 1);
+  assert.deepEqual(statuses(), ['failed', 'failed']);
+  assert.deepEqual(calls.map(paths => paths.length), [2]);
+  assert.equal(result.failedCount, 2);
+  assert.equal(result.skippedCount, 0);
   assert.equal(result.trashedBytes, 0);
   assert.equal(result.actualFreedBytes, 0);
   assert.ok(result.errors.length);
   for (const file of files) assert.equal(await readFile(file, 'utf8'), '{}');
+});
+
+test('partial trash failure reconciles the entire batch without retrying replacement files', async t => {
+  const { add, scan, ledger, statuses } = await fixture(t);
+  const a = await add('codex/cache/a');
+  const b = await add('workbuddy/cache/b', 'moved');
+  const secret = await add('codex/credentials.json');
+  const { items, registry, allowedRoots } = await scan();
+  const ids = [a, b, secret].map(file => items.find(item => item.path === file)!.itemId);
+  const plan = createDryRunPlan(registry, ids);
+  const calls: string[][] = [];
+  const result = await executeTrashClean(plan, registry, ledger, {
+    allowedRoots, trashFn: async paths => {
+      calls.push(paths);
+      await rename(b, b + '.moved');
+      await rename(a, a + '.moved');
+      await writeFile(a, 'replacement');
+      throw new Error('partial failure');
+    },
+  });
+  assert.deepEqual(calls, [[a, b]]);
+  assert.equal(await readFile(a, 'utf8'), 'replacement');
+  assert.deepEqual(result.trashedItemIds, [ids[1]]);
+  assert.equal(result.trashedBytes, 5);
+  assert.equal(result.trashedCount, 1);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.skippedCount, 1);
+  assert.deepEqual(statuses().sort(), ['completed', 'failed']);
 });
 
 test('successful cleanup sends all paths in one recycle call and records them together', async t => {

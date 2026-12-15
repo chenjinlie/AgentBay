@@ -160,46 +160,35 @@ export async function executeTrashClean(
   if (!ready.length) return result;
 
   const trash = options.trashFn ?? systemTrash;
-  const completed: Ready[] = [];
   const ledgerEntries: LedgerEntry[] = [];
-  const markCompleted = (pending: Ready) => {
-    completed.push(pending);
-    result.trashedItemIds.push(pending.item.itemId);
-    result.trashedBytes += pending.size;
-  };
-  const markFailed = (pending: Ready, message: string) => {
-    result.failedCount++;
-    result.errors.push(pending.item.itemId + ' ' + message);
-    ledgerEntries.push({ ...pending.entry, status: 'failed', error: message });
-  };
-
+  let batchFailed = false;
   try {
-    // One recycle call for the whole batch; the trash helper chunks too large inputs internally.
-    await trash(ready.map(pending => pending.item.path));
-    for (const pending of ready) markCompleted(pending);
+    await trash(ready.map(({ item }) => item.path));
   } catch {
-    // Batch failed (or partially applied): fall back to one call per item so we can
-    // report exactly which items were trashed and keep stop-on-failure semantics.
-    for (const pending of ready) {
-      const exists = await lstat(pending.item.path).then(() => true, () => false);
-      if (!exists) {
-        markCompleted(pending);
+    // A failed batch can have moved some files. Never retry paths that may now refer to new files.
+    batchFailed = true;
+  }
+  for (const { item, entry, size } of ready) {
+    if (batchFailed) {
+      let error = '移入回收站失败，已中止';
+      try {
+        await lstat(item.path);
+      } catch (cause) {
+        // Only a missing path indicates that the helper already moved this item.
+        error = (cause as NodeJS.ErrnoException).code === 'ENOENT' ? '' : '无法核实回收结果，请重新扫描';
+      }
+      if (error) {
+        result.failedCount++;
+        result.errors.push(item.itemId + ' ' + error);
+        ledgerEntries.push({ ...entry, status: 'failed', error });
         continue;
       }
-      try {
-        await trash([pending.item.path]);
-        markCompleted(pending);
-      } catch {
-        markFailed(pending, '移入回收站失败，已中止');
-        break;
-      }
     }
-    result.skippedCount = plan.items.length - result.trashedCount - result.failedCount;
+    result.trashedItemIds.push(item.itemId);
+    result.trashedBytes += size;
+    ledgerEntries.push({ ...entry, status: 'completed' });
   }
-  for (const pending of completed) {
-    ledgerEntries.push({ ...pending.entry, status: 'completed' });
-  }
-  result.trashedCount = completed.length;
+  result.trashedCount = result.trashedItemIds.length;
   ledger.recordLedgerMany(ledgerEntries);
   return result;
 }

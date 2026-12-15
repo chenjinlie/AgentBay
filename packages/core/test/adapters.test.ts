@@ -248,6 +248,8 @@ test('Antigravity flags brain sessions with agent-only transcripts as subagents'
   await transcript('planner', [planner]);
   await transcript('userfirst', [user, system]);
   await transcript('hasuser', [system, user]);
+  await transcript('exact-limit', [system.padEnd(64 * 1024)]);
+  await transcript('past-limit', [system.padEnd(64 * 1024), user]);
   await transcript('padded', [
     system, JSON.stringify({ type: 'TOOL_RESULT', content: 'x'.repeat(64 * 1024) }), user,
   ]);
@@ -266,7 +268,11 @@ test('Antigravity flags brain sessions with agent-only transcripts as subagents'
   const byId = new Map(sessions.map(s => [s.sessionId, s]));
   assert.equal(byId.get('sub')?.isSubagent, true);
   assert.equal(byId.get('planner')?.isSubagent, true);
-  assert.equal(byId.get('padded')?.isSubagent, true);
+  assert.equal(byId.get('exact-limit')?.isSubagent, true);
+  for (const id of ['padded', 'past-limit']) {
+    assert.ok(byId.has(id), id);
+    assert.notEqual(byId.get(id)?.isSubagent, true, id);
+  }
   for (const id of ['userfirst', 'hasuser', 'with-md', 'with-meta', 'annotated', 'indexed']) {
     assert.notEqual(byId.get(id)?.isSubagent, true, id);
   }
@@ -363,4 +369,58 @@ test('WorkBuddy ignores loose files under sessions folders and only derives UUID
   assert.deepEqual(sessions.map(s => s.sessionId), [id]);
   assert.equal(sessions[0].nativeTitle, '真实会话');
   assert.equal(items.find(i => i.displayPath === 'sessions/12232.json')?.sessionId, undefined);
+});
+
+test('project outputs use origin evidence and keep source, inputs and internal files separate', async () => {
+  const { classifyProjectOutput } = await import('../dist/index.js');
+  const classify = (displayPath: string, overrides: Partial<import('../dist/index.js').ScanItem> = {}) =>
+    classifyProjectOutput({
+      itemId: 'sample', path: displayPath, displayPath, toolId: 'workbuddy', sessionId: 'demo',
+      sizeBytes: 1, riskTier: 'history', category: 'artifacts', locked: false, ...overrides,
+    }).kind;
+  const indexed = { isWorkspaceFile: true };
+  assert.equal(classify('deliverables/report.docx', indexed), 'output');
+  assert.equal(classify('generated_images/demo/example.png', { toolId: 'codex' }), 'output');
+  assert.equal(classify('brain/demo/report.md', { toolId: 'antigravity' }), 'output');
+  assert.equal(classify('attachments/demo/input.pdf', { toolId: 'codex' }), 'review');
+  assert.equal(classify('workspace/sessions/demo/.user_uploaded/input.pdf'), 'review');
+  assert.equal(classify('report.docx', { toolId: 'workspace', category: 'project_docs' }), 'review');
+  assert.equal(classify('projects/old.md'), 'review');
+  for (const name of ['app.ts', 'settings.yaml', 'src/icon.svg', 'README.md']) {
+    assert.equal(classify(name, indexed), 'source', name);
+  }
+  for (const name of ['.env.local', 'credentials.json', 'logs/run.txt', 'transcript.jsonl', 'file-history/report.md']) {
+    assert.equal(classify(name, indexed), 'excluded', name);
+  }
+  assert.equal(classify('report.pdf', { ...indexed, riskTier: 'protected' }), 'excluded');
+  assert.equal(classify('report.pdf', { ...indexed, locked: true }), 'excluded');
+  assert.equal(classify('reports', { isDirectoryGroup: true }), 'excluded');
+});
+
+test('only WorkBuddy timestamp workspaces are temporary; explicit project choices win', async t => {
+  const { db, scan, ledger } = await fixture(t);
+  db('wb/workbuddy.db', `
+    CREATE TABLE sessions(id, title, custom_title, cwd);
+    INSERT INTO sessions VALUES
+      ('a', 'a', '', 'D:/WorkBuddy/2026-08-30-23-55-08'),
+      ('b', 'b', '', 'D:/WorkBuddy AI/2026-09-17-17-19-41/'),
+      ('c', 'c', '', 'D:/Reports/2026-08-30-23-55-08'),
+      ('d', 'd', '', 'D:/WorkBuddy/2026-08-30-23-55-08-report');
+  `);
+  const first = await scan();
+  assert.equal(first.sessions.length, 4);
+  assert.equal(first.projects.length, 4);
+  const temporary = first.projects.filter(p => p.isTemporary);
+  assert.equal(temporary.length, 2);
+  const { projectId, name } = temporary[0];
+  ledger.upsertProject({ projectId, name });
+  assert.equal((await scan()).projects.filter(p => p.isTemporary).length, 1);
+});
+
+test('Codex desktop names supersede stale JSONL without importing unrelated state rows', async t => {
+  const { scan, db, add } = await fixture(t);
+  db('cx/state_5.sqlite', "CREATE TABLE threads(id, name, title); INSERT INTO threads VALUES ('c','current','prompt'),('hidden','other','text')");
+  await add('cx/session_index.jsonl', '{"id":"c","thread_name":"stale"}');
+  const snapshot = await scan();
+  assert.deepEqual(snapshot.sessions.map(s => s.canonicalTitle), ['current']);
 });

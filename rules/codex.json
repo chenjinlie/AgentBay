@@ -124,6 +124,12 @@
       "description": "Persisted agent memories v2; strictly protected."
     },
     {
+      "pattern": "state_*.sqlite*",
+      "riskTier": "protected",
+      "category": "state-db",
+      "description": "Codex thread database and journals; never archive or clean."
+    },
+    {
       "pattern": ".codex-global-state.sqlite*",
       "riskTier": "protected",
       "category": "state-db",

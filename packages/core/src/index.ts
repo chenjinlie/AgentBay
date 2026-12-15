@@ -9,3 +9,4 @@ export * from './archiver.js';
 export * from './handoff.js';
 export * from './renamer.js';
 export * from './staleness.js';
+export * from './outputs.js';

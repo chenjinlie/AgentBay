@@ -1,3 +1,4 @@
+import { openCodexState } from './nativeIndex.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { lstat, open, readdir } from 'node:fs/promises';
 import os from 'node:os';
@@ -224,12 +225,13 @@ async function readLocks(tool: ToolId, root: string) {
 }
 
 // Only inspect bounded headers. Never retain a transcript body in the snapshot.
-async function readHeader(file: string, limit: number): Promise<string> {
+async function readHeader(file: string, limit: number, requireComplete = false): Promise<string> {
   const handle = await open(file, 'r').catch(() => undefined);
   if (!handle) return '';
   try {
     const buffer = Buffer.alloc(limit);
     const { bytesRead } = await handle.read(buffer);
+    if (requireComplete && bytesRead !== (await handle.stat()).size) return '';
     return buffer.toString('utf8', 0, bytesRead).replace(/^\uFEFF/, '');
   } catch {
     return '';
@@ -406,7 +408,8 @@ async function isAntigravitySubagent(root: string, folder: string, cache: Map<st
       assertPathWithinAllowedRoots(transcript, [root]);
       await rejectSymlinkOrJunction(transcript);
       if ((await lstat(transcript)).isFile()) {
-        result = isSubagentTranscript(await readHeader(transcript, 64 * 1024));
+        // A later USER_INPUT may be outside the header. Keep uncertain sessions visible.
+        result = isSubagentTranscript(await readHeader(transcript, 64 * 1024, true));
       }
     }
   } catch { result = false; }
@@ -421,7 +424,7 @@ interface ExternalSessionMeta {
   updatedAt?: string;
 }
 
-async function loadExternalSessionMeta(toolId: ToolId, root: string) {
+async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames: Map<string, string>) {
   const result = new Map<string, ExternalSessionMeta & { updatedAt: string }>();
   function merge(id: unknown, values: ExternalSessionMeta, mtime: number) {
     if (typeof id !== 'string' || !id.trim()) return;
@@ -436,10 +439,8 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string) {
   if (toolId === 'codex') {
     const file = path.join(root, 'session_index.jsonl');
     const stat = await lstat(file).catch(() => undefined);
-    if (!stat?.isFile()) return result;
-    const handle = await open(file, 'r').catch(() => undefined);
-    if (!handle) return result;
-    try {
+    const handle = stat?.isFile() ? await open(file, 'r').catch(() => undefined) : undefined;
+    if (handle && stat) try {
       for await (const line of handle.readLines()) {
         try {
           const row = JSON.parse(line);
@@ -449,6 +450,19 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string) {
       }
     } catch { /* An index being rewritten should not block scanning. */ }
     finally { await handle.close(); }
+    const state = await openCodexState(root, true).catch(() => undefined);
+    if (state) {
+      try {
+        const rows = state.db.prepare('SELECT id, ' + (state.hasName ? 'name' : 'title') + ' AS label FROM threads');
+        for (const row of rows.iterate()) {
+          const existing = result.get(String(row.id));
+          const label = sanitizeTitle(row.label);
+          if (existing && label) existing.title = label;
+          else if (label) codexNames.set(String(row.id), label);
+        }
+      } catch { /* Older Codex versions may only expose the JSONL index. */ }
+      finally { state.db.close(); }
+    }
     return result;
   }
 
@@ -628,6 +642,7 @@ abstract class FileAdapter implements ToolAdapter {
     canNativeRename: true, canInferWorkspace: true, canParseBlobs: false, canDetectLocks: true,
   };
   readonly projectNames = new Map<string, string>();
+  readonly temporaryProjects = new Set<string>();
   readonly artifactRoots = new Set<string>();
   private sessions?: SessionRecord[];
 
@@ -672,14 +687,23 @@ abstract class FileAdapter implements ToolAdapter {
     const needsArchive = (file: string) => !this.options.ledger?.hasArchive(this.toolId, file);
     this.artifactRoots.clear();
     this.projectNames.clear();
+    this.temporaryProjects.clear();
     const projectIdsFor = (names: string[]) => [...new Set(names.map(workspace => {
       const id = projectKey(workspace);
       this.projectNames.set(id, path.win32.basename(workspace) || id);
+      // WorkBuddy creates timestamped workspaces for standalone conversations.
+      const normalized = workspace.replaceAll('\\', '/').replace(/\/+$/, '');
+      if (this.toolId === 'workbuddy' &&
+          /(?:^|\/)workbuddy(?: ai)?\/20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])-(?:[01]\d|2[0-3])-[0-5]\d-[0-5]\d$/i.test(normalized)) {
+        this.temporaryProjects.add(id);
+      }
       return id;
     }))];
     for (const root of new Set(roots)) {
       try { await rejectSymlinkOrJunction(root); } catch { continue; }
-      const extMeta = await loadExternalSessionMeta(this.toolId, root);
+      // A state-only thread must not add a phantom session or bypass transcript filtering.
+      const codexNames = new Map<string, string>();
+      const extMeta = await loadExternalSessionMeta(this.toolId, root, codexNames);
       const checkedTranscripts = new Set<string>();
       const subagentCache = new Map<string, boolean>();
       const locks = await readLocks(this.toolId, root);
@@ -701,7 +725,8 @@ abstract class FileAdapter implements ToolAdapter {
           return (await readLocks(this.toolId, root))(rel, modified, sessionId, category);
         };
         const ext = sessionId ? extMeta.get(sessionId) : undefined;
-        const inferTopic = this.toolId === 'codex' && !ext?.title && /^rollout-.*\.jsonl$/i.test(path.basename(file));
+        const indexedTitle = ext?.title || (sessionId && codexNames.get(sessionId));
+        const inferTopic = this.toolId === 'codex' && !indexedTitle && /^rollout-.*\.jsonl$/i.test(path.basename(file));
         const meta = !count && !codexArtifact && riskTier !== 'protected' && (sessionId || archiveFolders.test(rel))
           ? await metadata(file, inferTopic, size) : {};
         const projectIds = projectIdsFor(workspaceNames(ext?.cwd ? { ...meta, cwd: ext.cwd } : meta, rel));
@@ -711,7 +736,7 @@ abstract class FileAdapter implements ToolAdapter {
             isLocalAlias: false, projectIds: [], updatedAt: '', locked,
           };
           const explicitTitle = sanitizeTitle(meta.nativeTitle) || sanitizeTitle(meta.title) || sanitizeTitle(meta.sessionTitle);
-          const resolvedTitle = ext?.title || explicitTitle;
+          const resolvedTitle = indexedTitle || explicitTitle;
           if (resolvedTitle) {
             session.nativeTitle = resolvedTitle;
             delete session.suggestedTopic;
@@ -841,7 +866,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   const sessions: SessionRecord[] = [];
   const projects = new Map<string, {
     projectId: string; name: string; workspacePath?: string; archiveTargetDir?: string; isScanDir?: boolean;
-    itemCount: number; sizeBytes: number; sessionCount: number;
+    itemCount: number; sizeBytes: number; sessionCount: number; isTemporary?: boolean;
   }>();
   const files = await loadToolRules(options.rulesDir ?? defaultRules, options.homeDir);
   const allToolRoots = [...files.flatMap(file => file.roots), ...Object.values(options.rootOverrides ?? {})];
@@ -858,7 +883,9 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     for (const item of scanned) if (item.isWorkspaceFile) indexed.set(pathKey(item.path), item);
     sessions.push(...await adapter.listSessions());
     for (const [projectId, name] of adapter.projectNames) {
-      projects.set(projectId, { projectId, name, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
+      const isTemporary = adapter.temporaryProjects.has(projectId) && !projects.has(projectId);
+      projects.set(projectId, { projectId, name, itemCount: 0, sizeBytes: 0, sessionCount: 0,
+        ...(isTemporary ? { isTemporary: true } : {}) });
     }
   }
   const workbuddySessions = new Map(sessions.filter(s => s.toolId === 'workbuddy').map(s => [s.sessionId, s]));

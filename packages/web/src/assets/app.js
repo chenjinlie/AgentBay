@@ -32,6 +32,7 @@ const safe = i => i.riskTier === 'safe' && !backup(i) && !i.unarchivedWarning &&
 const available = i => !i.locked;
 const selected = new Set(), drafts = new Map();
 let data, projects, sessions, docs, garbage, scope = '', mode = 'projects';
+let showTemporary = localStorage.getItem('showTemporaryProjects') === 'true';
 let onlyWithDocs = false, page = 0, busy = false;
 let docType = 'doc', tool = '', statusFilter = '', order = 'size';
 let conflict = 'version', stub = true, selectionControls = [];
@@ -207,6 +208,11 @@ $('menu').onclick = () => $('sidebar').classList.toggle('expanded');
 $('hideMenu').onclick = () => $('sidebar').classList.remove('expanded');
 $('history').onclick = () => { if (data) navigate('history'); };
 $('history').prepend(icon('clock'));
+$('systemSettings').onclick = () => run(async () => {
+  const settings = await request('ai/settings');
+  $('sidebar').classList.remove('expanded');
+  modelSettings(settings);
+}, '正在读取模型配置…');
 
 function resetFilters() {
   docType = 'doc';
@@ -227,9 +233,11 @@ function navigate(next, id = '') {
 
 function navigation() {
   const allSessions = [...sessions.values()].filter(isMainSession);
-  const visibleProjects = [...projects.values()].filter(p =>
+  const allProjects = [...projects.values()].filter(p =>
     p.projectId !== 'unclaimed' && (p.docs.length || p.sessionCount || p.isScanDir)
   );
+  const temporaryCount = allProjects.filter(p => p.isTemporary).length;
+  const visibleProjects = allProjects.filter(p => showTemporary || !p.isTemporary);
   const unclaimed = projects.get('unclaimed');
   const counts = { projects: visibleProjects.length, sessions: allSessions.length,
     clean: bytes(size(garbage)) };
@@ -256,6 +264,13 @@ function navigation() {
   }
   if (mode === 'projects') {
     filters.append('项目列表 · 共 ' + visibleProjects.length + ' 个项目', addDirectoryButton());
+    if (temporaryCount) filters.append(el('label', 'line',
+      check('显示临时项目', showTemporary, value => {
+        showTemporary = value;
+        localStorage.setItem('showTemporaryProjects', String(value));
+        if (!value && projects.get(scope)?.isTemporary) navigate('projects');
+        else navigation();
+      }), '显示临时项目（' + temporaryCount + '）'));
     choice('', '全部项目', docs);
     for (const p of visibleProjects) choice(p.projectId, p.name, p.docs);
     if (unclaimed && (unclaimed.docs.length > 0 || scope === 'unclaimed')) {
@@ -302,7 +317,9 @@ function render() {
   if (mode === 'projects') {
     const label = project ? (project.isScanDir ? '本地项目' : '关联项目') + ' · ' +
       (project.sessionCount || 0) + ' 个对话' : '项目与文档';
-    $('actions').append(box('line', el('h3', 'grow', label), addDirectoryButton()));
+    $('actions').append(box('line', el('h3', 'grow', label),
+      project && project.projectId !== 'unclaimed' ? button('汇总项目产出', () => collectOutputs(project), 'primary') : null,
+      addDirectoryButton()));
   }
   if (mode === 'sessions' && !scope) {
     const visibleSessions = [...sessions.values()].filter(s => isMainSession(s) && visibleSession(s));
@@ -604,7 +621,8 @@ function trash(items) {
       box('', '误删可从回收站找回。请先核对文件，尤其是没有归档的文档和备份。'), details,
       box('line end', button('取消', () => modal.close()), button('确认移入回收站', () => run(async () => {
         const r = await request('clean', { planId: plan.planId, allowConfirmItems });
-        notice('已移入回收站 ' + r.trashedCount + ' 项 · 跳过 ' + r.skippedCount + ' 项 · 失败 ' + r.failedCount + ' 项');
+        notice('已移入回收站 ' + r.trashedCount + ' 项 · 跳过 ' + r.skippedCount + ' 项 · 失败 ' + r.failedCount + ' 项' +
+          (r.failedCount ? '。请重新扫描并核对回收站后再操作。' : ''));
         applyCleanResult(r);
       }, '正在移入回收站…'), 'danger', !accepted.length)));
   }, '正在核对文件…');
@@ -696,6 +714,201 @@ function settings(p) {
       path.value = p.archiveTargetDir;
       notice('归档位置已保存');
     }), '', !p.docs.length && p.projectId === 'unclaimed'), archiveOptions());
+}
+
+function modelSettings(saved) {
+  const presets = [
+    ['', '自定义 · OpenAI 兼容'],
+    ['https://api.openai.com/v1', 'OpenAI'],
+    ['https://api.deepseek.com/v1', 'DeepSeek'],
+    ['https://dashscope.aliyuncs.com/compatible-mode/v1', '阿里云百炼'],
+    ['http://127.0.0.1:11434/v1', 'Ollama · 本机'],
+    ['http://127.0.0.1:1234/v1', 'LM Studio · 本机']
+  ];
+  const normalize = s => (s || '').trim().replace(/\/+$/, '');
+  const current = normalize(saved.baseUrl);
+  const provider = select(presets, presets.some(([url]) => url === current) ? current : '', '服务商');
+  const base = field('https://…/v1', current);
+  const key = field('请输入密钥');
+  key.type = 'password';
+  key.autocomplete = 'new-password';
+  key.spellcheck = false;
+  const title = field('输入或选择模型 ID', saved.titleModel);
+  const archive = field('留空沿用对话命名模型', saved.archiveModel);
+  const choices = el('datalist');
+  choices.id = 'modelChoices';
+  for (const input of [title, archive]) input.setAttribute('list', choices.id);
+  const row = (text, input) => {
+    input.setAttribute('aria-label', text);
+    return el('label', 'model-field', span(text), input);
+  };
+  const status = el('small', 'muted');
+  status.setAttribute('role', 'status');
+  const clear = check('清除密钥', false, () => {
+    key.value = '';
+    key.disabled = clear.checked;
+  });
+  const clearLabel = el('label', '', clear, '清除密钥');
+  function updateEndpoint() {
+    key.value = '';
+    clear.checked = key.disabled = false;
+    const reuse = saved.hasKey && normalize(base.value) === current;
+    clearLabel.hidden = !reuse;
+    key.placeholder = reuse ? '已配置 · 留空保留原密钥' : '使用本地免密服务时可留空';
+    choices.replaceChildren();
+  }
+  updateEndpoint();
+  provider.onchange = () => {
+    base.value = provider.value;
+    title.value = archive.value = '';
+    updateEndpoint();
+  };
+  base.oninput = () => {
+    provider.value = presets.some(([url]) => url === normalize(base.value)) ? normalize(base.value) : '';
+    updateEndpoint();
+  };
+  const source = { env: '来自环境变量', file: '已保存到本机', none: '未配置', error: '读取失败，请重新配置' };
+  function action(path, message) {
+    return () => run(async () => {
+      modal.querySelector('.error').textContent = '';
+      status.textContent = '';
+      const body = { baseUrl: normalize(base.value), key: key.value.trim(), clearKey: clear.checked,
+        titleModel: title.value.trim(), archiveModel: archive.value.trim() };
+      if (!body.baseUrl) throw new Error('请填写 API 地址');
+      if (path !== 'models' && !body.titleModel) throw new Error('请填写对话命名模型');
+      status.textContent = message;
+      let response;
+      try { response = await request('ai/' + path, body); }
+      finally { status.textContent = ''; }
+      if (path === 'models') {
+        choices.replaceChildren(...response.models.map(id => new Option(id, id)));
+        status.textContent = response.models.length
+          ? '已获取 ' + response.models.length + ' 个模型，点击模型输入框选择或手动填写。'
+          : '服务未返回模型列表，可手动输入模型 ID。';
+      } else if (path === 'test') {
+        status.textContent = '连接成功，当前填写的模型可用。';
+      } else {
+        key.value = '';
+        modal.close();
+        notice('大模型配置已保存，立即生效。');
+      }
+    }, message);
+  }
+  const form = box('model-form',
+    box('line', el('strong', 'grow', '大模型配置'), span(source[saved.source], 'badge')),
+    row('服务商', provider), row('API 地址', base), row('API 密钥', key),
+    box('line', el('small', 'grow', '密钥在本机加密保存。更换地址后请重新填写。'), clearLabel),
+    box('line model-heading', el('strong', 'grow', '模型分配'), button('获取模型列表', action('models', '正在获取模型列表…'))),
+    choices, row('对话命名模型', title), row('归档分析模型', archive),
+    el('small', '', '获取列表和测试会访问上方地址。测试仅发送示例文本，可能产生费用。'),
+    status);
+  form.oninput = form.onchange = () => {
+    status.textContent = modal.querySelector('.error').textContent = '';
+  };
+  popup('系统设置', form, box('line end', button('测试连接', action('test', '正在测试连接…')),
+    button('保存配置', action('settings', '正在保存配置…'), 'primary')));
+  modal.addEventListener('close', () => { key.value = ''; }, { once: true });
+}
+
+async function modelSuggestions(task, ids, projectId) {
+  if (!ids.length) throw new Error('请先勾选需要分析的对话或文档');
+  const config = await request('ai?task=' + task);
+  if (!config.origin) throw new Error('请先在左下角「系统设置」中完成大模型配置。');
+  const content = task === 'title' ? '助手回答节选（每条最多 2000 字符）' : '可读文档节选（每份最多 1500 字符）';
+  if (!window.confirm('本次选中 ' + ids.length + ' 项，将发送' + content + '到 ' + config.origin +
+    '，模型为 ' + config.model + '。可能包含敏感内容并产生费用。仅生成建议，是否继续？')) return;
+  const results = new Map();
+  for (let offset = 0; offset < ids.length; offset += 4) {
+    $('progress').textContent = '正在分析 ' + (offset + 1) + ' / ' + ids.length;
+    const rows = await request('ai/suggest', { task, ids: ids.slice(offset, offset + 4), projectId, revision: config.revision });
+    for (const row of rows) results.set(row.id, row);
+  }
+  return results;
+}
+
+function collectOutputs(project) {
+  const groups = { output: [], review: [], source: [], archived: [] };
+  for (const item of data.items) {
+    if (!item.projectIds?.includes(project.projectId) || item.output.kind === 'excluded') continue;
+    const kind = item.archived && !item.staleArchive ? 'archived' :
+      item.output.kind === 'output' && item.projectIds.length > 1 ? 'review' : item.output.kind;
+    groups[kind].push(item);
+  }
+  const recommendations = new Map();
+  const aiStatus = el('small');
+  const analyse = button('AI 归档建议', () => run(async () => {
+    const ids = [...chosen].filter(i => ['output','review'].includes(i.output.kind)).map(i => i.itemId);
+    const rows = await modelSuggestions('archive', ids, project.projectId);
+    if (!rows) return;
+    const names = { keep: '建议归档', review: '建议复核', skip: '建议暂缓' };
+    let valid = 0;
+    for (const row of rows.values()) {
+      if (row.decision) valid++;
+      recommendations.set(row.id, row.decision ? names[row.decision] + ' · ' + row.reason :
+        row.failed ? '模型请求失败' : '无可用文本');
+    }
+    aiStatus.textContent = '已获得 ' + valid + ' 条建议，勾选保持不变。请核对后复制。';
+    show();
+  }));
+  const defaults = groups.output.filter(available);
+  const chosen = new Set(defaults);
+  const target = field('项目归档文件夹', project.draft ?? project.archiveTargetDir ?? '');
+  const labels = { output: '建议汇总', review: '待确认', source: '代码与工程文件', archived: '已归档' };
+  const tabs = select(Object.entries(groups).map(([k, list]) => [k, labels[k] + ' · ' + list.length]),
+    Object.keys(groups).find(k => groups[k].length) || 'output', '文件分类');
+  const list = box('details'), total = el('strong', 'grow');
+  const confirm = button('确认复制', () => run(async () => {
+    const value = target.value.trim();
+    if (!value || !chosen.size) throw new Error('请选择文件并填写项目归档文件夹');
+    if (value !== project.archiveTargetDir) await saveTarget(project, value);
+    const r = await request('archive', {
+      projectId: project.projectId, itemIds: [...chosen].map(i => i.itemId),
+      onConflict: 'version', writeRedirectStub: false, trashSourceAfterVerify: false
+    });
+    notice('已汇总 ' + r.archivedCount + ' 份 · 跳过重复 ' + r.skippedDedupeCount +
+      ' 份 · 失败 ' + r.failedCount + ' 份，原件保留');
+    await scan();
+  }, '正在复制并校验项目产出…'), 'primary');
+  function update() {
+    total.textContent = '已选 ' + chosen.size + ' 份 · ' + bytes(size([...chosen]));
+    confirm.disabled = !chosen.size || !target.value.trim();
+  }
+  function show() {
+    const rows = groups[tabs.value];
+    list.replaceChildren();
+    if (!rows.length) list.append(empty('当前分类没有文件'));
+    let offset = 0;
+    function more() {
+      for (const item of rows.slice(offset, offset + 100)) {
+        const toggle = check(item.displayPath, chosen.has(item), yes => {
+          if (yes) chosen.add(item); else chosen.delete(item);
+          update();
+        }, item.locked);
+        const reason = [tools[item.toolId], item.output.reason, item.projectIds.length > 1 && '关联多个项目',
+          item.staleArchive && '原件已更新', item.locked && '使用中', bytes(item.sizeBytes)].filter(Boolean).join(' · ');
+        list.append(el('label', 'line detail', toggle, box('grow', item.displayPath, el('small', '', reason),
+          recommendations.has(item.itemId) ? el('strong', '', recommendations.get(item.itemId)) : null)));
+      }
+      offset += 100;
+      if (rows.length > offset) {
+        const next = button('继续显示（剩余 ' + (rows.length - offset) + ' 份）', () => { next.remove(); more(); });
+        list.append(next);
+      }
+    }
+    more();
+    list.scrollTop = 0;
+    update();
+  }
+  tabs.onchange = show;
+  target.oninput = update;
+  show();
+  popup('汇总项目产出 · ' + project.name,
+    el('small', '', '覆盖当前项目全部分页。只预选来源明确的新产出和更新版本，其他文件可手选。'),
+    box('line settings', tabs, button('只选建议项', () => {
+      chosen.clear(); defaults.forEach(i => chosen.add(i)); show();
+    }), button('清空选择', () => { chosen.clear(); show(); }), analyse), aiStatus, list,
+    el('small', '', '保存为此项目的归档文件夹。同名保留版本，原文件不变，不写入跳转说明。'), target,
+    box('line', total, confirm));
 }
 
 function archive(items) {
@@ -827,7 +1040,23 @@ function previewRename(list, options) {
     const summary = box('line rename-summary',
       span('已预勾选 ' + preChecked + ' 个', 'badge green'),
       span('跳过 ' + (rows.length - preChecked) + ' 个', 'badge muted'));
-    popup('确认新名称', summary, details, button('应用改名', () => run(async () => {
+    const aiStatus = el('small');
+    const generate = button('AI 阅读回答拟标题', () => run(async () => {
+      const batch = controls.filter(c => c.checked);
+      const rows = await modelSuggestions('title', batch.map(c => sessionKey(c.row)));
+      if (!rows) return;
+      let updated = 0, failed = 0;
+      for (const control of batch) {
+        const suggestion = rows.get(sessionKey(control.row));
+        if (suggestion?.title) {
+          control.input.value = suggestion.title;
+          updated++;
+        } else if (suggestion?.failed) failed++;
+      }
+      aiStatus.textContent = '已拟标题 ' + updated + ' 个 · 缺少回答 ' + (batch.length - updated - failed) +
+        ' 个 · 请求失败 ' + failed + ' 个。未生成的保留原预览。';
+    }));
+    popup('确认新名称', summary, box('line', generate, aiStatus), details, button('应用改名', () => run(async () => {
       const items = controls.filter(control => control.checked).map(control => ({
         toolId: control.row.toolId,
         sessionId: control.row.sessionId,
@@ -837,7 +1066,9 @@ function previewRename(list, options) {
       if (items.some(item => !item.newTitle)) throw new Error('请填写新对话名');
       const result = await request('rename/apply', { items });
       applyRenameResult(result);
-      notice('已同步 ' + result.nativeRenamed + ' 个 · 本机改名 ' + result.localAliased + ' 个 · 失败 ' + result.failed + ' 个');
+      const reasons = [...new Set(result.results.filter(row => row.error).map(row => tools[row.toolId] + ' ' + row.error))];
+      notice(['已同步 ' + result.nativeRenamed + ' 个 · 本机改名 ' + result.localAliased + ' 个 · 失败 ' + result.failed + ' 个',
+        ...reasons].join(' · '));
     }), 'primary', !rows.length));
   }, '正在生成改名预览…');
 }

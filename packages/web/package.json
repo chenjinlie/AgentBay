@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --experimental-strip-types --test test/server.test.ts",
+    "test": "npm run build && node --experimental-strip-types --test test/server.test.ts test/excerpts.test.ts test/vault.test.ts test/settings.test.ts",
     "dev": "npm run build && node dist/cli.js"
   }
 }

@@ -1,9 +1,12 @@
+import { answerExcerpt, documentExcerpt } from './excerpts.js';
+import { registerAiSettings } from './aiSettings.js';
+import { suggest } from './model.js';
 import path from 'node:path';
 import { lstat, open, opendir, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  AgentBayLedger, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
+  AgentBayLedger, classifyProjectOutput, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
   applyRenames, generateHandoffCard, previewTemplateRenames,
   assertPathWithinAllowedRoots, rejectSymlinkOrJunction, isRedirectStub,
   type SessionRecord, type DryRunPlan, type ToolId,
@@ -272,13 +275,13 @@ export function createServer(options: ServerOptions = {}) {
         const archived = item.isDirectoryGroup
           ? archiveFolders.test(fields.displayPath + '/') && item.unarchivedWarning === false
           : scanLedger.hasArchive(item.toolId, item.path);
-        return { ...fields, isDirectoryGroup: !!item.isDirectoryGroup, archived };
+        return { ...fields, isDirectoryGroup: !!item.isDirectoryGroup, archived, output: classifyProjectOutput(item) };
       });
       return {
         overview: overview(),
         archivedCount: scanLedger.countArchives(),
-        projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir, isScanDir }) =>
-          ({ projectId, name, itemCount, sizeBytes, sessionCount, isScanDir,
+        projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir, isScanDir, isTemporary }) =>
+          ({ projectId, name, itemCount, sizeBytes, sessionCount, isScanDir, isTemporary,
             archiveTargetDir: archiveTargetDir && portablePath(archiveTargetDir) })),
         unclaimed: items.filter(item => item.projectId === 'unclaimed'),
         items,
@@ -505,6 +508,41 @@ export function createServer(options: ServerOptions = {}) {
     });
   });
 
+  const currentModel = registerAiSettings(app, options.homeDir);
+  app.post('/api/ai/suggest', async (req, reply) => {
+    const body = req.body;
+    if (!validBody(body, ['task', 'ids', 'projectId', 'revision']) || !stringList(body.ids) ||
+        !body.ids.length || body.ids.length > 4 || (body.task !== 'title' && body.task !== 'archive')) {
+      return reply.code(400).send({ error: '建议参数无效' });
+    }
+    const model = await currentModel(body.task, body.revision);
+    if (!model) return reply.code(409).send({ error: '模型未配置或设置已更改，请重新确认' });
+    if (!snapshot || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const current = snapshot;
+    const index = indexSessions(current.sessions);
+    const task = body.task;
+    return Promise.all(body.ids.map(async id => {
+      try {
+        if (task === 'title') {
+          const session = index.get(id);
+          if (!session || session.isSubagent || id !== sessionKey(session)) return { id };
+          const text = await answerExcerpt(session, current.items, current.allowedRoots);
+          if (!text) return { id };
+          const fields = await suggest(model, 'title', text);
+          const [preview] = previewTemplateRenames([session], { overrides: { [id]: fields } });
+          return { id, title: preview.proposedTitle };
+        }
+        const item = current.registry.getById(id);
+        if (task !== 'archive' || !item || item.locked || typeof body.projectId !== 'string' ||
+            !item.projectIds?.includes(body.projectId) ||
+            !['output', 'review'].includes(classifyProjectOutput(item).kind)) return { id };
+        const text = await documentExcerpt(item, current.allowedRoots);
+        if (!text) return { id };
+        return { id, ...await suggest(model, 'archive', text) };
+      } catch { return { id, failed: true }; }
+    }));
+  });
+
   app.post('/api/rename/preview', async (req, reply) => {
     if (!snapshot || busy) return reply.code(409).send({ error: '请先完成扫描' });
     const body = req.body ?? {};
@@ -545,7 +583,7 @@ export function createServer(options: ServerOptions = {}) {
       }
       const { sessionId, toolId, nativeTitle } = session;
       seen.add(sessionKey(session));
-      requests.push({ sessionId, toolId, nativeTitle, newTitle: item.newTitle.trim() });
+      requests.push({ sessionId, toolId, nativeTitle, previousTitle: session.canonicalTitle, newTitle: item.newTitle.trim() });
     }
     busy = true;
     try {
@@ -558,7 +596,11 @@ export function createServer(options: ServerOptions = {}) {
       }
       snapshot.overview.unnamedSessions = snapshot.sessions.filter(s => !s.nativeTitle && !s.isLocalAlias && s.canonicalTitle === s.sessionId).length;
       return { ...result, results: result.results.map(row =>
-        row.error === undefined ? row : { ...row, error: '改名失败' }) };
+        row.error === undefined ? row : { ...row, error:
+          row.error === 'Antigravity service required' ? '请打开 Antigravity 后重试' :
+          row.error === 'Antigravity update pending' ? 'Antigravity 尚未确认标题，请稍后重新扫描' :
+          row.error === 'Codex thread not found' ? 'Codex 中找不到该会话' :
+          row.error === 'Antigravity conversation missing' ? 'Antigravity 中找不到该会话' : '改名失败' }) };
     } finally {
       busy = false;
     }

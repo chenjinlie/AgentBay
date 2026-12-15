@@ -1,6 +1,11 @@
+import { execFile } from 'node:child_process';
+import os from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { checkFile, openCodexState, openIndex } from './nativeIndex.js';
 import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AgentBayLedger } from './ledger.js';
@@ -16,6 +21,8 @@ export interface RenameRequest {
   toolId: ToolId;
   sessionId: string;
   nativeTitle: string;
+  /** Displayed title immediately before this operation. Keep nativeTitle for original-title search. */
+  previousTitle?: string;
   newTitle: string;
 }
 
@@ -59,31 +66,61 @@ function cleanTopic(title: string) {
   return Array.from(cleaned).slice(0, 24).join('').trim() || '对话摘要';
 }
 
-function antigravityBridge(): NativeRename | undefined {
-  const address = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
-  const token = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+function antigravityBridge(connection?: { address: string; token: string }): NativeRename | undefined {
+  const address = connection?.address ?? process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+  const token = connection?.token ?? process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
   if (!address || !token) return;
   return async (sessionId, title) => {
-    const response = await fetch('http://' + address + '/product.v1.ConversationService/UpdateConversation', {
+    const response = await fetch('http://' + address + '/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Codeium-Csrf-Token': token },
-      body: JSON.stringify({ conversationId: sessionId, annotations: { title } }),
+      headers: { 'Content-Type': 'application/json', 'X-Codeium-Csrf-Token': token, 'Connect-Protocol-Version': '1' },
+      body: JSON.stringify({ cascadeIds: [sessionId], annotations: { title }, mergeAnnotations: true }),
       signal: AbortSignal.timeout(10_000),
       redirect: 'error',
     });
-    if (!response.ok) throw new Error('Antigravity UpdateConversation HTTP ' + response.status);
+    if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
+      throw new Error('Antigravity annotation update failed');
+    }
+    const result = await response.json();
+    if (!result || typeof result !== 'object' || Array.isArray(result) || Object.keys(result).length) {
+      throw new Error('Unexpected Antigravity response');
+    }
   };
 }
 
-async function checkFile(root: string, file: string) {
-  assertPathWithinAllowedRoots(file, [root]);
-  try {
-    await rejectSymlinkOrJunction(file);
-    const stat = await lstat(file);
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Unsafe native session file');
-    return stat;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+// Only use the default desktop profile. Old hub files survive application restarts.
+async function runningAntigravity(root: string) {
+  if (process.platform !== 'win32' || path.relative(os.homedir(), root).replaceAll('\\', '/').toLowerCase() !== '.gemini/antigravity') return;
+  const dir = path.join(root, 'daemon');
+  const names = await readdir(dir).catch(() => []);
+  if (!names.length) return;
+  await rejectSymlinkOrJunction(dir);
+  const system = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+  const run = promisify(execFile);
+  const options = { windowsHide: true, timeout: 10000, maxBuffer: 4 * 1024 * 1024 };
+  const { stdout } = await run(path.join(system, 'WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command',
+      "Get-Process -Name language_server -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\\antigravity\\resources\\bin\\language_server.exe' } | ForEach-Object { $_.Id }; exit 0"], options);
+  const processes = new Set(stdout.trim().split(/\s+/));
+  if (!stdout.trim()) return;
+  const sockets = await run(path.join(system, 'netstat.exe'), ['-ano', '-p', 'tcp'], options);
+  const owners = new Map<string, string>();
+  for (const line of sockets.stdout.split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts[0] === 'TCP' && parts[2] === '0.0.0.0:0') owners.set(parts[1], parts[4]);
+  }
+  for (const name of names) {
+    const port = /^hub_(\d+)\.json$/.exec(name)?.[1];
+    const address = '127.0.0.1:' + port;
+    const pid = owners.get(address);
+    if (!port || !pid || !processes.has(pid)) continue;
+    const file = path.join(dir, name);
+    const stat = await checkFile(root, file);
+    if (!stat || stat.size > 8192) continue;
+    const hub = JSON.parse(await readFile(file, 'utf8'));
+    if (hub.pid === Number(pid) && hub.httpPort === Number(port) && typeof hub.csrfToken === 'string' && hub.csrfToken) {
+      return antigravityBridge({ address, token: hub.csrfToken });
+    }
   }
 }
 
@@ -94,21 +131,6 @@ async function checkFileEntry(file: string) {
     return stat;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-}
-
-async function openIndex(root: string, name: string) {
-  const file = path.join(root, name);
-  if (!await checkFile(root, file)) return;
-  // SQLite can also write its journal and shared-memory sidecars.
-  for (const suffix of ['-journal', '-wal', '-shm']) await checkFile(root, file + suffix);
-  const db = new DatabaseSync(file);
-  try {
-    db.exec('PRAGMA busy_timeout = 5000;');
-    return db;
-  } catch (error) {
-    db.close();
-    throw error;
   }
 }
 
@@ -140,20 +162,56 @@ async function renameCodexBatch(root: string, items: RenameItem[]) {
   const file = path.join(root, 'session_index.jsonl');
   const stat = await checkFile(root, file);
   const updatedAt = new Date().toISOString();
-  const handle = await open(file, stat ? 'a+' : 'ax+', 0o600);
+  const state = await openCodexState(root);
+  const db = state?.db;
   try {
-    // Keep a final unterminated JSON record intact. Append the separator and records in one write.
-    const last = Buffer.alloc(1);
-    if (stat?.size) await handle.read(last, 0, 1, stat.size - 1);
-    const separator = stat?.size && last[0] !== 10 ? '\n' : '';
-    const lines = items.map((item, index) => (index === 0 ? separator : '') +
-      JSON.stringify({ id: item.sessionId, thread_name: item.title, updated_at: updatedAt }) + '\n');
-    const buffer = Buffer.from(lines.join(''));
-    if ((await handle.write(buffer)).bytesWritten !== buffer.length) throw new Error('Incomplete Codex index write');
-    return items.map(() => undefined) as Array<Error | undefined>;
-  } finally {
-    await handle.close();
-  }
+    db?.exec('BEGIN IMMEDIATE');
+    // Current Codex displays name. Some threads keep the first user prompt in title.
+    const update = db?.prepare(state?.hasName
+      ? 'UPDATE threads SET title = CASE WHEN title = name THEN :title ELSE title END, name = :title WHERE id = :id'
+      : 'UPDATE threads SET title = :title WHERE id = :id');
+    const accepted: RenameItem[] = [];
+    const results = items.map(item => {
+      if (update && !update.run({ title: item.title, id: item.sessionId }).changes) {
+        return new Error('Codex thread not found');
+      }
+      accepted.push(item);
+      return undefined;
+    });
+    if (accepted.length) {
+      const handle = await open(file, stat ? 'a+' : 'ax+', 0o600);
+      try {
+        const start = (await handle.stat()).size;
+        const last = Buffer.alloc(1);
+        if (start) await handle.read(last, 0, 1, start - 1);
+        const separator = start && last[0] !== 10 ? '\n' : '';
+        const buffer = Buffer.from(separator + accepted.map(item =>
+          JSON.stringify({ id: item.sessionId, thread_name: item.title, updated_at: updatedAt }) + '\n').join(''));
+        const { bytesWritten } = await handle.write(buffer);
+        try {
+          if (bytesWritten !== buffer.length) throw new Error('Incomplete Codex index write');
+          await handle.sync();
+          db?.exec('COMMIT');
+        } catch (error) {
+          // Never remove another process's append on rollback.
+          const tail = Buffer.alloc(bytesWritten);
+          // Windows append handles lack truncate permission.
+          const rollback = await open(file, 'r+');
+          try {
+            const current = await rollback.stat();
+            const original = await handle.stat();
+            await rollback.read(tail, 0, bytesWritten, start);
+            if (current.ino === original.ino && current.dev === original.dev &&
+                tail.equals(buffer.subarray(0, bytesWritten)) && (await rollback.stat()).size === start + bytesWritten) {
+              await rollback.truncate(start);
+            }
+          } finally { await rollback.close(); }
+          throw error;
+        }
+      } finally { await handle.close(); }
+    } else db?.exec('ROLLBACK');
+    return results;
+  } finally { db?.close(); }
 }
 
 function encodePbtxtString(title: string) {
@@ -179,6 +237,37 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
   }
   if (!pending.length) return results;
 
+  const live = await runningAntigravity(root);
+  if (live) {
+    for (const index of pending) {
+      const { sessionId, title } = items[index];
+      try {
+        if (!await checkFile(root, path.join(root, 'conversations', sessionId + '.db'))) {
+          throw new Error('Antigravity conversation missing');
+        }
+        await live(sessionId, title);
+      } catch (error) {
+        results[index] = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    // The language server queues summary and search index refreshes after acknowledging the RPC.
+    const remaining = new Set(pending.filter(index => !results[index]));
+    const db = await openIndex(root, 'conversation_summaries.db', true);
+    if (db) {
+      try {
+        const read = db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ?');
+        for (let attempt = 0; remaining.size && attempt < 25; attempt++) {
+          if (attempt) await delay(400);
+          for (const index of remaining) {
+            if (read.get(items[index].sessionId)?.title === items[index].title) remaining.delete(index);
+          }
+        }
+        for (const index of remaining) results[index] = new Error('Antigravity update pending');
+      } finally { db.close(); }
+    }
+    return results;
+  }
+
   let dir: string;
   try {
     dir = assertPathWithinAllowedRoots(path.join(root, 'annotations'), [root]);
@@ -195,6 +284,10 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
   let db: DatabaseSync | undefined;
   try {
     db = await openIndex(root, 'conversation_summaries.db');
+    if (db?.prepare('PRAGMA table_info(conversation_summaries)').all().some(row => row.name === 'raw_summary')) {
+      db.close();
+      throw new Error('Antigravity service required');
+    }
   } catch (error) {
     const failure = error instanceof Error ? error : new Error(String(error));
     for (const index of pending) results[index] ??= failure;
@@ -202,7 +295,10 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
   }
 
   const limit = 64 * 1024;
-  type Staged = { index: number; id: string; title: string; file: string; temp: string };
+  type Staged = {
+    index: number; id: string; title: string; file: string; temp: string;
+    original: Buffer | undefined; after: string;
+  };
   const staged: Staged[] = [];
   const failStaged = (error: unknown) => {
     const failure = error instanceof Error ? error : new Error(String(error));
@@ -219,7 +315,8 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
         const file = path.join(dir, id + '.pbtxt');
         const stat = await checkFileEntry(file);
         if (stat && stat.size > limit) throw new Error('Annotation exceeds 64 KB');
-        const before = stat ? await readFile(file, 'utf8') : '';
+        const original = stat ? await readFile(file) : undefined;
+        const before = original?.toString('utf8') ?? '';
         const quoted = encodePbtxtString(title);
         const field = /^([ \t]*title[ \t]*:[ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')/m;
         const eol = before.includes('\r\n') ? '\r\n' : '\n';
@@ -230,7 +327,7 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
 
         temp = file + '.' + randomUUID() + '.tmp';
         await writeFile(temp, after, { flag: 'wx', mode: 0o600 });
-        return { index, id, title, file, temp };
+        return { index, id, title, file, temp, original, after };
       } catch (error) {
         if (temp) await unlink(temp).catch(() => undefined);
         results[index] = error instanceof Error ? error : new Error(String(error));
@@ -240,6 +337,8 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
     for (const entry of prepared) if (entry) staged.push(entry);
     if (!staged.length) return results;
 
+    // SQLite rollback cannot undo file replacements. Retain the bounded input bytes until commit.
+    const replaced: Staged[] = [];
     let inTransaction = false;
     try {
       if (db) {
@@ -248,21 +347,19 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
       }
       const update = db?.prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?');
       for (const entry of staged) {
+        if (db) db.exec('SAVEPOINT rename_item');
         try {
-          if (db) db.exec('SAVEPOINT rename_item');
-          try {
-            // Leave the old annotation intact on SQL failure. Rolling back the savepoint undoes this item only.
-            update?.run(entry.title, entry.id);
-            await rename(entry.temp, entry.file);
-            if (db) db.exec('RELEASE rename_item');
-          } catch (error) {
-            if (db) db.exec('ROLLBACK TO rename_item; RELEASE rename_item');
-            throw error;
-          }
+          update?.run(entry.title, entry.id);
+          await rename(entry.temp, entry.file);
+          replaced.push(entry);
         } catch (error) {
+          if (db) db.exec('ROLLBACK TO rename_item; RELEASE rename_item');
           results[entry.index] = error instanceof Error ? error : new Error(String(error));
           await unlink(entry.temp).catch(() => undefined);
+          continue;
         }
+        // A broken savepoint means the transaction itself is no longer reliable.
+        if (db) db.exec('RELEASE rename_item');
       }
       if (db) {
         db.exec('COMMIT');
@@ -271,6 +368,23 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
     } catch (error) {
       if (db && inTransaction) {
         try { db.exec('ROLLBACK'); } catch { /* keep the original failure */ }
+      }
+      for (const entry of replaced.reverse()) {
+        try {
+          const stat = await checkFile(root, entry.file);
+          if (!stat || stat.size !== Buffer.byteLength(entry.after) ||
+              await readFile(entry.file, 'utf8') !== entry.after) {
+            throw new Error('Annotation changed externally');
+          }
+          if (entry.original === undefined) {
+            await unlink(entry.file);
+          } else {
+            await writeFile(entry.temp, entry.original, { flag: 'wx', mode: 0o600 });
+            await rename(entry.temp, entry.file);
+          }
+        } catch {
+          results[entry.index] = new Error('Antigravity rollback incomplete; check annotation and database title');
+        }
       }
       for (const entry of staged) await unlink(entry.temp).catch(() => undefined);
       return failStaged(error);
@@ -408,7 +522,7 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
     },
     entry: {
       id: randomUUID(), opType: 'rename' as const, itemId: item.toolId + ':' + item.sessionId,
-      sourcePath: item.nativeTitle, targetPath: item.newTitle, status: 'completed' as const, createdAt: updatedAt,
+      sourcePath: requests[item.index].previousTitle ?? item.nativeTitle, targetPath: item.newTitle, status: 'completed' as const, createdAt: updatedAt,
     },
   }));
   const ledgered = new Set<number>();
@@ -428,7 +542,7 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
   }
 
   let nativeRenamed = 0, localAliased = 0, failed = 0;
-  const results: Array<Omit<RenameRequest, 'nativeTitle'> & { isLocalAlias: boolean; error?: string }> = [];
+  const results: Array<Omit<RenameRequest, 'nativeTitle' | 'previousTitle'> & { isLocalAlias: boolean; error?: string }> = [];
   const succeededByIndex = new Map(succeeded.map(item => [item.index, item]));
   requests.forEach((req, index) => {
     const base = { toolId: req.toolId, sessionId: req.sessionId, newTitle: req.newTitle };
