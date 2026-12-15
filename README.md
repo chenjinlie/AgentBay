@@ -16,6 +16,8 @@
 
 AgentBay gives you one loopback-only Web dashboard and a stdio MCP interface. It classifies files with JSON rules, groups sessions by project, shows reclaimable space, archives selected artifacts with SHA-256 verification and a manifest, dry-runs cleanup before moving anything to the OS trash, and records operations in `~/.agentbay/agentbay.sqlite`.
 
+Generate a one-click Markdown handoff with decisions, next steps, and archive paths. Preview batch titles locally with `{MMDD}|{type}|{topic}`. Antigravity and Codex use native rename bridges when configured. Otherwise, AgentBay saves searchable local aliases, as it always does for WorkBuddy. Rescan to flag outdated archive copies.
+
 ### 3-tool capability matrix
 
 | Capability | Antigravity | Codex | WorkBuddy |
@@ -60,6 +62,7 @@ npm run dev:web
 npm run start:mcp
 ```
 
+- With the built CLI binaries linked locally, run `npx agentbay` for the Web UI or `npx agentbay-mcp` for stdio MCP.
 - `npm run dev:web` serves the Web UI, prints the local URL with the startup token, and keeps running.
 - `npm run start:mcp` launches the stdio MCP server; configure it in an MCP client from the repository root. Use separate terminals for the Web UI and MCP server.
 
@@ -95,6 +98,8 @@ Apache-2.0. See [LICENSE](LICENSE).
 - **成果容易误删、操作无迹可查：** 有价值产物容易被清理，手工操作也没有留下归档位置或清理记录。
 
 AgentBay 提供一个仅本机可访问的 Web 整理台和 stdio MCP 接口：按 JSON 规则给文件分级、按项目聚合会话、统计可回收空间；对选定产物执行带 SHA-256 校验和清单的归档；清理前先生成 Dry-Run，再只移入系统回收站；所有操作与归档索引都记入 `~/.agentbay/agentbay.sqlite`。
+
+一键生成包含结论、待办和归档路径的 Markdown 续聊包。用本地模板 `{MMDD}|{type}|{topic}` 预览批量改名。Antigravity 和 Codex 配置桥接后可原生改名，未配置时保存本地别名。WorkBuddy 始终使用本地别名。规范名和原名均可搜索，重扫会提示归档副本已过期。
 
 ### 三工具能力矩阵
 
@@ -140,6 +145,7 @@ npm run dev:web
 npm run start:mcp
 ```
 
+- 构建并在本机链接命令后，可用 `npx agentbay` 启动 Web 整理台，或用 `npx agentbay-mcp` 启动 stdio MCP 服务。
 - `npm run dev:web` 启动 Web 整理台并打印带启动令牌的本地地址，进程持续运行。
 - `npm run start:mcp` 启动 stdio MCP 服务，请在仓库根目录下由 MCP 客户端配置启动；Web 与 MCP 请使用不同终端。
 

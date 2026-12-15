@@ -23,6 +23,7 @@ export interface ScanItem {
   sessionId?: string;
   locked: boolean;
   unarchivedWarning?: boolean;
+  staleArchive?: boolean;
 }
 
 export interface SessionRecord {
@@ -87,7 +88,12 @@ export interface DryRunPlan {
   }>;
 }
 
+export type SessionAliasRecord = Pick<SessionRecord,
+  'toolId' | 'sessionId' | 'canonicalTitle' | 'nativeTitle' | 'isLocalAlias' | 'updatedAt'>;
+
 export interface HandoffCard {
+  project?: ProjectMapping;
+  projectIds: string[];
   sessionId: string;
   toolId: ToolId;
   title: string;

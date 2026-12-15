@@ -144,7 +144,7 @@ test('project target, verified archive, history and rescan', async t => {
   const rulesDir = path.join(homeDir, 'rules');
   const root = path.join(homeDir, 'workbuddy');
   const archiveTargetDir = path.join(homeDir, 'exports');
-  const source = path.join(root, 'workspace', 'demo', 'report.md');
+  const source = path.join(root, 'workspace', 'demo', 'sessions', 'report.md');
   await mkdir(path.dirname(source), { recursive: true });
   await writeFile(source, 'report');
   await mkdir(rulesDir);
@@ -210,4 +210,70 @@ test('project target, verified archive, history and rescan', async t => {
   assert.deepEqual(entries[0], { opType: 'archive_copy', status: 'completed',
     sha256: archives[0].sha256, createdAt: entries[0].createdAt });
   assert.ok(entries[0].createdAt);
+  const { sessionId } = second.sessions[0];
+  for (const url of ['/api/rename/preview', '/api/rename/apply', '/api/handoff']) {
+    const response = await app.inject({ method: 'POST', url, headers: { host }, payload: {} });
+    assert.equal(response.statusCode, 401);
+  }
+  await api('/api/rename/preview', { overrides: { [sessionId]: { topic: 42 } } }, 400);
+  await api('/api/rename/apply', { items: [{ sessionId, newTitle: 'A' }, { sessionId: 'unknown', newTitle: 'B' }] }, 400);
+  await api('/api/handoff', { sessionId, decisions: [123] }, 400);
+  const [preview] = await api('/api/rename/preview', {
+    sessionIds: [sessionId], template: '{type}|{topic}',
+    overrides: { [sessionId]: { type: '研究', topic: '报告' } },
+  });
+  assert.equal(preview.proposedTitle, '研究|报告');
+  assert.equal(preview.willNativeRename, false);
+  const renamed = await api('/api/rename/apply', { items: [{ sessionId, newTitle: preview.proposedTitle }] });
+  assert.equal(renamed.localAliased, 1);
+  assert.equal(renamed.failed, 0);
+  assert.equal((await api('/api/search')).sessions[0].isLocalAlias, true);
+  assert.equal((await api('/api/overview')).unnamedSessions, 0);
+  const { card, markdown } = await api('/api/handoff', {
+    sessionId, summary: '完成初稿', decisions: ['保留原文'], todos: ['复审'],
+  });
+  assert.equal(card.title, preview.proposedTitle);
+  assert.equal(card.summary, '完成初稿');
+  assert.deepEqual(card.decisions, ['保留原文']);
+  assert.deepEqual(card.todos, ['复审']);
+  assert.equal(card.archivedFiles[0].name, 'report.md');
+  assert.match(markdown, /report\.md/);
+  await writeFile(source, 'edited report');
+  const third = await api('/api/scan', {});
+  assert.equal(third.items[0].staleArchive, true);
+  assert.equal(third.sessions[0].canonicalTitle, preview.proposedTitle);
+
+});
+
+test('injected native rename keeps the original title searchable', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-rename-'));
+  const root = path.join(homeDir, 'codex');
+  const rootOverrides = { codex: root, workbuddy: path.join(homeDir, 'wb'), antigravity: path.join(homeDir, 'ag') };
+  const calls: string[][] = [];
+  const { app } = createServer({
+    token, homeDir, rootOverrides, ledgerDbPath: ':memory:',
+    codexRenameFn: async (id, title) => { calls.push([id, title]); },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(homeDir, { recursive: true, force: true });
+  });
+  await mkdir(path.join(root, 'sessions'), { recursive: true });
+  await writeFile(path.join(root, 'sessions', 'demo.jsonl'), JSON.stringify({ title: 'Original' }));
+  const post = async (url: string, payload: Record<string, unknown>) => {
+    const response = await app.inject({ method: 'POST', url, headers, payload });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  await post('/api/scan', {});
+  const [row] = await post('/api/rename/preview', { overrides: { demo: { customTitle: 'Updated' } } });
+  assert.equal(row.willNativeRename, true);
+  assert.deepEqual(calls, []);
+  const result = await post('/api/rename/apply', { items: [{ sessionId: row.sessionId, newTitle: row.proposedTitle }] });
+  assert.equal(result.nativeRenamed, 1);
+  assert.deepEqual(calls, [['demo', 'Updated']]);
+  const [session] = (await app.inject({ url: '/api/search?q=Original', headers })).json().sessions;
+  assert.equal(session.canonicalTitle, 'Updated');
+  assert.equal(session.nativeTitle, 'Original');
+  assert.equal(session.isLocalAlias, false);
 });

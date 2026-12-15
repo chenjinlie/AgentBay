@@ -109,3 +109,21 @@ dialog footer { padding: 18px 0 0; margin-top: 16px }
 #notice { white-space: pre-wrap; max-height: 220px; overflow: auto }
 #records { max-height: 45vh; overflow: auto }
 #copy { margin-top: 10px }
+
+#governance { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; margin-top: 16px }
+.tools, .notes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px }
+.tools { padding: 18px 20px; gap: 24px }
+.tools :is(#template, select, textarea) {
+  display: block; width: 100%; margin: 4px 0 12px; padding: 9px;
+  color: inherit; font: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
+}
+textarea { resize: vertical }
+#sessionInfo { margin-bottom: 10px }
+.badge { display: inline-block; padding: 1px 7px; margin-inline: 6px; border-radius: 6px; background: var(--active); color: var(--accent); font-size: 12px }
+#renameRows, #markdown { max-height: 40vh; overflow: auto }
+#renameRows label { display: flex; align-items: flex-start; gap: 8px; cursor: pointer }
+#renameRows small { display: block }
+#markdown { white-space: pre-wrap; background: var(--paper); padding: 12px; border-radius: 8px }
+@media (max-width: 700px) {
+  .tools { grid-template-columns: minmax(0, 1fr); padding: 12px }
+}

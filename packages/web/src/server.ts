@@ -2,7 +2,8 @@ import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import {
   AgentBayLedger, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
-  type DryRunPlan, type ToolId,
+  applyRenames, generateHandoffCard, previewTemplateRenames,
+  type SessionRecord, type DryRunPlan, type ToolId,
 } from '@agentbay/core';
 import { randomBytes } from 'node:crypto';
 import Fastify from 'fastify';
@@ -16,6 +17,8 @@ interface ServerOptions {
   homeDir?: string;
   rootOverrides?: Partial<Record<ToolId, string>>;
   allowedArchiveRoots?: string[];
+  antigravityRenameFn?: (sessionId: string, title: string) => Promise<void>;
+  codexRenameFn?: (sessionId: string, title: string) => Promise<void>;
   trashFn?: (paths: string[]) => Promise<void>;
 }
 
@@ -23,6 +26,27 @@ function validBody(body: unknown, keys: string[]): body is Record<string, unknow
   return !!body && typeof body === 'object' && !Array.isArray(body) &&
     Object.keys(body).every(key => keys.includes(key)) &&
     (!('allowConfirmItems' in body) || typeof body.allowConfirmItems === 'boolean');
+}
+
+function stringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+// The API addresses sessions by ID alone. Never choose between tools sharing an ID.
+function indexSessions(sessions: SessionRecord[]) {
+  const index = new Map<string, SessionRecord | undefined>();
+  for (const session of sessions) {
+    index.set(session.sessionId, index.has(session.sessionId) ? undefined : session);
+  }
+  return index;
+}
+
+function validOverrides(value: unknown, index: ReturnType<typeof indexSessions>):
+    value is Record<string, { type?: string; topic?: string; customTitle?: string }> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.entries(value).every(([id, fields]) => index.get(id) &&
+      validBody(fields, ['type', 'topic', 'customTitle']) &&
+      Object.values(fields).every(field => typeof field === 'string'));
 }
 
 function asset(name: string) {
@@ -215,6 +239,86 @@ export function createServer(options: ServerOptions = {}) {
     ledger ??= new AgentBayLedger(options.ledgerDbPath);
     return { entries: ledger.listLedgerEntries(50).map(({ status, opType, sha256, createdAt }) =>
       ({ status, opType, sha256, createdAt })) };
+  });
+
+  app.post('/api/handoff', async (req, reply) => {
+    if (!snapshot || !ledger || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const body = req.body;
+    if (!validBody(body, ['sessionId', 'summary', 'decisions', 'todos']) ||
+        typeof body.sessionId !== 'string' || !body.sessionId.trim() ||
+        (body.summary !== undefined && typeof body.summary !== 'string') ||
+        (body.decisions !== undefined && !stringList(body.decisions)) ||
+        (body.todos !== undefined && !stringList(body.todos))) {
+      return reply.code(400).send({ error: '交接参数无效' });
+    }
+    const session = indexSessions(snapshot.sessions).get(body.sessionId);
+    if (!session) return reply.code(400).send({ error: '请选择唯一的已扫描会话' });
+    const archivedEntries = ledger.listSessionArchives(session.toolId, session.sessionId);
+    return generateHandoffCard({
+      session, project: findProject(session.projectIds[0]), archivedEntries,
+      summary: body.summary, decisions: body.decisions, todos: body.todos,
+    });
+  });
+
+  app.post('/api/rename/preview', async (req, reply) => {
+    if (!snapshot || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const body = req.body ?? {};
+    const index = indexSessions(snapshot.sessions);
+    if (!validBody(body, ['sessionIds', 'template', 'overrides']) ||
+        (body.template !== undefined && typeof body.template !== 'string') ||
+        (body.sessionIds !== undefined && (!stringList(body.sessionIds) ||
+          !body.sessionIds.every(id => index.get(id)))) ||
+        (body.overrides !== undefined && !validOverrides(body.overrides, index))) {
+      return reply.code(400).send({ error: '改名预览参数无效' });
+    }
+    const selected = body.sessionIds && new Set(body.sessionIds);
+    const sessions = snapshot.sessions.filter(s => !selected || selected.has(s.sessionId));
+    return previewTemplateRenames(sessions, { template: body.template, overrides: body.overrides })
+      .map(row => ({
+        ...row,
+        willNativeRename: row.willNativeRename ||
+          (row.toolId === 'codex' && !!options.codexRenameFn) ||
+          (row.toolId === 'antigravity' && !!options.antigravityRenameFn),
+      }));
+  });
+
+  app.post('/api/rename/apply', async (req, reply) => {
+    if (!snapshot || !ledger || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const body = req.body;
+    if (!validBody(body, ['items']) || !Array.isArray(body.items) || !body.items.length) {
+      return reply.code(400).send({ error: '改名参数无效' });
+    }
+    const index = indexSessions(snapshot.sessions);
+    const requests = [];
+    const seen = new Set<string>();
+    for (const item of body.items) {
+      if (!validBody(item, ['sessionId', 'newTitle']) || typeof item.sessionId !== 'string' ||
+          typeof item.newTitle !== 'string' || !item.newTitle.trim() || seen.has(item.sessionId)) {
+        return reply.code(400).send({ error: '改名条目无效或重复' });
+      }
+      const session = index.get(item.sessionId);
+      if (!session) return reply.code(400).send({ error: '请选择唯一的已扫描会话' });
+      const { sessionId, toolId, nativeTitle } = session;
+      seen.add(sessionId);
+      requests.push({ sessionId, toolId, nativeTitle, newTitle: item.newTitle.trim() });
+    }
+    busy = true;
+    try {
+      const result = await applyRenames(requests, ledger, {
+        antigravityRenameFn: options.antigravityRenameFn, codexRenameFn: options.codexRenameFn,
+      });
+      for (const row of result.results) {
+        const session = index.get(row.sessionId);
+        if (!session || row.error !== undefined) continue;
+        session.canonicalTitle = row.newTitle;
+        session.isLocalAlias = row.isLocalAlias;
+      }
+      snapshot.overview.unnamedSessions = snapshot.sessions.filter(s => !s.nativeTitle && !s.isLocalAlias && s.canonicalTitle === s.sessionId).length;
+      return { ...result, results: result.results.map(row =>
+        row.error === undefined ? row : { ...row, error: '改名失败' }) };
+    } finally {
+      busy = false;
+    }
   });
 
   app.post('/api/dry-run', async (req, reply) => {

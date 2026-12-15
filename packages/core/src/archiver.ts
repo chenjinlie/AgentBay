@@ -16,7 +16,7 @@ interface ArchiveOptions {
   allowedArchiveRoots?: string[];
 }
 
-async function digest(file: string) {
+export async function digest(file: string) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest('hex');

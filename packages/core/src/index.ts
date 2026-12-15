@@ -6,3 +6,6 @@ export * from './adapters.js';
 export * from './search.js';
 export * from './cleaner.js';
 export * from './archiver.js';
+export * from './handoff.js';
+export * from './renamer.js';
+export * from './staleness.js';

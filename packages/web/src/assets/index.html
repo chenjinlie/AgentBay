@@ -50,6 +50,37 @@
           <button class="primary" id="preview" disabled>生成 Dry-Run 预演</button></footer>
       </article>
     </section>
+    <section id="governance" hidden>
+      <div class="bar"><h2>会话治理与续聊包</h2><small id="sessionCount"></small></div>
+      <div class="tools">
+        <div>
+          <label for="template">批量改名模板</label>
+          <input id="template" value="{MMDD}|{type}|{topic}" spellcheck="false">
+          <div class="controls">
+            <button id="renamePreview">预览批量改名</button>
+            <button id="renameApply" disabled>应用选中改名</button>
+          </div>
+          <p id="renameStatus" role="status"></p>
+          <div id="renameRows"></div>
+        </div>
+        <div id="editor">
+          <label for="session">选择续聊会话</label>
+          <select id="session"></select>
+          <div id="sessionInfo"></div>
+          <label>摘要<textarea id="brief" rows="2"></textarea></label>
+          <div class="notes">
+            <label>结论<textarea id="decisions" rows="2" placeholder="每行一条"></textarea></label>
+            <label>待办<textarea id="todos" rows="2" placeholder="每行一条"></textarea></label>
+          </div>
+          <div class="controls">
+            <button class="primary" id="handoff">生成续聊包</button>
+            <button id="copyHandoff" disabled>一键复制 Markdown</button>
+          </div>
+          <p id="handoffStatus" role="status"></p>
+          <pre id="markdown" hidden></pre>
+        </div>
+      </div>
+    </section>
     <details id="history">
       <summary>操作账本 / 归档记录</summary>
       <div class="controls"><button id="ledger">最近 50 条操作</button>

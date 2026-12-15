@@ -53,7 +53,7 @@ function setBusy(value) {
   busy = value;
   byId('scan').disabled = value;
   query.disabled = value || !snapshot;
-  byId('projects').inert = byId('list').inert = value;
+  byId('governance').inert = byId('projects').inert = byId('list').inert = value;
   updateSelection();
 }
 
@@ -77,6 +77,7 @@ function fileRow(item, sessionLocked) {
   };
   const info = element('span');
   info.append(element('span', item.displayPath, 'path'), element('small', item.toolId + ' · ' + item.category + fileCount(item)));
+  if (item.staleArchive === true) info.append(element('strong', '归档副本已过期', 'warning'));
   if (item.unarchivedWarning) info.append(element('strong', '成果尚未归档，请先备份', 'warning'));
   const risk = !disabled && needsConfirm(item) ? 'confirm' : item.riskTier;
   row.append(input, info, element('span', bytes(item.sizeBytes), 'size'),
@@ -87,7 +88,10 @@ function fileRow(item, sessionLocked) {
 const sessionKey = record => record.toolId + ':' + record.sessionId;
 
 function renderList(sessions, items, offset = 0, paging = false) {
-  if (!paging) selected.clear();
+  if (!paging) {
+    selected.clear();
+    showSessions(sessions);
+  }
   updateSelection();
   const pageSize = 300;
   const page = items.slice(offset, offset + pageSize);
@@ -117,6 +121,7 @@ function renderList(sessions, items, offset = 0, paging = false) {
     group.open = pageSessions.length === 1;
     const title = element('summary', (session.locked ? '🔒 ' : '') +
       (session.canonicalTitle || session.nativeTitle || '未命名会话'));
+    appendTitleInfo(title, session);
     title.append(element('small', ' · ' + session.toolId + ' · ' + files.length + ' 项'));
     group.append(title);
     for (const file of files) group.append(fileRow(file, session.toolId !== 'workbuddy' && session.locked));
@@ -187,6 +192,7 @@ async function scan(message = '') {
     byId('status').textContent = message;
   } catch (error) {
     snapshot = null;
+    showSessions([]);
     selected.clear();
     byId('projects').replaceChildren();
     byId('list').replaceChildren();
@@ -202,6 +208,7 @@ query.oninput = () => {
   clearTimeout(searchTimer);
   const term = query.value.trim();
   if (!term) return showScope();
+  showSessions([]);
   selected.clear();
   updateSelection();
   for (const button of byId('projects').children) button.setAttribute('aria-pressed', 'false');
@@ -370,3 +377,150 @@ async function loadHistory(projectId = '') {
 byId('history').ontoggle = () => { if (byId('history').open) loadHistory(); };
 byId('ledger').onclick = () => loadHistory();
 byId('archiveProject').onchange = event => loadHistory(event.target.value);
+
+const sessionPicker = byId('session');
+const renameRows = byId('renameRows');
+const renameStatus = byId('renameStatus');
+const handoffStatus = byId('handoffStatus');
+const markdown = byId('markdown');
+const drafts = new Map();
+let visibleSessions = [];
+let proposals = [];
+
+function appendTitleInfo(node, session) {
+  node.append(element('span', session.isLocalAlias ? '本地别名' : '原生', 'badge'),
+    element('small', '原名 ' + (session.nativeTitle || '未命名')));
+}
+
+function clearPreview() {
+  proposals = [];
+  renameRows.replaceChildren();
+  renameStatus.textContent = '';
+  byId('renameApply').disabled = true;
+}
+
+function clearHandoff() {
+  markdown.textContent = handoffStatus.textContent = '';
+  markdown.hidden = byId('copyHandoff').disabled = true;
+}
+
+function showSessions(sessions) {
+  clearPreview();
+  clearHandoff();
+  const previous = sessionPicker.value;
+  visibleSessions = sessions;
+  byId('governance').hidden = !sessions.length;
+  byId('sessionCount').textContent = '当前范围 · ' + sessions.length + ' 个会话';
+  sessionPicker.replaceChildren(...sessions.map(s =>
+    projectOption(s.toolId + ' · ' + (s.canonicalTitle || s.nativeTitle || '未命名会话'), sessionKey(s))));
+  if (sessions.some(s => sessionKey(s) === previous)) sessionPicker.value = previous;
+  if (sessions.length) showSession();
+}
+
+const noteFields = ['brief', 'decisions', 'todos'];
+function showSession() {
+  clearHandoff();
+  const session = visibleSessions[sessionPicker.selectedIndex];
+  const info = byId('sessionInfo');
+  info.replaceChildren(element('strong', session.canonicalTitle || session.nativeTitle || '未命名会话'));
+  appendTitleInfo(info, session);
+  const draft = drafts.get(sessionPicker.value);
+  for (const field of noteFields) byId(field).value = draft?.[field] || '';
+}
+
+sessionPicker.onchange = showSession;
+for (const field of noteFields) {
+  byId(field).oninput = () => {
+    clearHandoff();
+    drafts.set(sessionPicker.value, Object.fromEntries(noteFields.map(id => [id, byId(id).value])));
+  };
+}
+
+byId('template').oninput = clearPreview;
+renameRows.onchange = () => {
+  const count = renameRows.querySelectorAll('input:checked').length;
+  byId('renameApply').disabled = !count;
+  renameStatus.textContent = proposals.length ? '已选 ' + count + ' / ' + proposals.length + ' 项，请核对后应用。' : '没有待改名会话。';
+};
+
+byId('renamePreview').onclick = async () => {
+  clearPreview();
+  setBusy(true);
+  renameStatus.textContent = '正在预览…';
+  try {
+    proposals = await request('rename/preview', {
+      sessionIds: visibleSessions.map(s => s.sessionId), template: byId('template').value.trim()
+    });
+    renameRows.replaceChildren(...proposals.map((item, index) => {
+      const row = element('label', '', 'detail');
+      const check = element('input');
+      check.type = 'checkbox';
+      check.value = String(index);
+      check.checked = true;
+      const text = element('span', item.currentCanonicalTitle || item.nativeTitle || '未命名会话');
+      text.append(element('span', item.willNativeRename ? '原生改名' : '本地别名', 'badge'),
+        element('small', item.toolId + ' · 原名 ' + (item.nativeTitle || '未命名')),
+        element('strong', '→ ' + item.proposedTitle));
+      row.append(check, text);
+      return row;
+    }));
+    renameRows.onchange();
+  } catch (error) {
+    renameStatus.textContent = error.message;
+  } finally {
+    setBusy(false);
+  }
+};
+
+byId('renameApply').onclick = async () => {
+  const items = Array.from(renameRows.querySelectorAll('input:checked'), input => {
+    const item = proposals[input.value];
+    return { sessionId: item.sessionId, newTitle: item.proposedTitle };
+  });
+  if (!items.length || busy) return;
+  setBusy(true);
+  clearPreview();
+  renameStatus.textContent = '正在应用改名…';
+  try {
+    const result = await request('rename/apply', { items });
+    const message = '原生改名 ' + result.nativeRenamed + ' 项 · 本地别名 ' + result.localAliased +
+      ' 项 · 失败 ' + result.failed + ' 项。';
+    await scan(message);
+    renameStatus.textContent = message;
+    if (byId('history').open) loadHistory();
+  } catch (error) {
+    renameStatus.textContent = '未能确认改名结果，请重新扫描。' + error.message;
+    setBusy(false);
+  }
+};
+
+byId('handoff').onclick = async () => {
+  const session = visibleSessions[sessionPicker.selectedIndex];
+  if (!session || busy) return;
+  clearHandoff();
+  setBusy(true);
+  handoffStatus.textContent = '正在生成…';
+  const lines = id => byId(id).value.split('\n').map(line => line.trim()).filter(Boolean);
+  try {
+    const result = await request('handoff', {
+      sessionId: session.sessionId, summary: byId('brief').value.trim() || undefined,
+      decisions: lines('decisions'), todos: lines('todos')
+    });
+    markdown.textContent = result.markdown;
+    markdown.hidden = byId('copyHandoff').disabled = false;
+    handoffStatus.textContent = '续聊包已生成。';
+  } catch (error) {
+    handoffStatus.textContent = error.message;
+  } finally {
+    setBusy(false);
+  }
+};
+
+byId('copyHandoff').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(markdown.textContent);
+    handoffStatus.textContent = '已复制续聊包。';
+  } catch {
+    handoffStatus.textContent = '剪贴板不可用，请手动复制下方 Markdown。';
+  }
+};

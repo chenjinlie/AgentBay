@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { lstat, open, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { detectStaleArchives } from './staleness.js';
 import type { AgentBayLedger } from './ledger.js';
 import { classifyRelativePath, loadToolRules, type ToolRuleFile } from './rules.js';
 import { isRedirectStub, rejectSymlinkOrJunction } from './security.js';
@@ -380,6 +381,17 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     }
   }
   const items = registry.listAll();
+  if (options.ledger) {
+    const aliases = new Map(options.ledger.listSessionAliases().map(a => [a.toolId + ':' + a.sessionId, a]));
+    for (const session of sessions) {
+      const alias = aliases.get(session.toolId + ':' + session.sessionId);
+      if (!alias) continue;
+      session.canonicalTitle = alias.canonicalTitle;
+      session.isLocalAlias = alias.isLocalAlias;
+      session.nativeTitle = alias.nativeTitle || session.nativeTitle;
+    }
+    await detectStaleArchives(items, options.ledger);
+  }
   const overrides = new Map<string, string>();
   for (const mapping of options.ledger?.listProjects() ?? []) {
     const { projectId, name, workspacePath, archiveTargetDir } = mapping;
@@ -401,7 +413,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   const overview = {
     archivedCount: options.ledger?.countArchives() ?? 0,
     projectCount: projects.size, reclaimableBytes: 0, pendingArchives: 0,
-    unnamedSessions: sessions.filter(s => !s.nativeTitle && !s.isLocalAlias).length, trashedBytes: 0, actualFreedBytes: 0,
+    unnamedSessions: sessions.filter(s => !s.nativeTitle && !s.isLocalAlias && s.canonicalTitle === s.sessionId).length, trashedBytes: 0, actualFreedBytes: 0,
   };
   for (const item of items) {
     if (item.unarchivedWarning) overview.pendingArchives++;

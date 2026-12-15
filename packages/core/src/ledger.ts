@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { readArchiveManifest } from './manifest.js';
-import type { ArchiveManifestEntry, LedgerEntry, ProjectMapping } from './types.js';
+import type { ArchiveManifestEntry, LedgerEntry, ProjectMapping, SessionAliasRecord, ToolId } from './types.js';
 
 function requireProject(projectId: string): void {
   if (!projectId?.trim()) throw new Error('Non-empty projectId required');
@@ -18,6 +18,17 @@ function projectFromRow(row: Record<string, unknown>): ProjectMapping {
   };
 }
 
+function aliasFromRow(row: Record<string, unknown>): SessionAliasRecord {
+  return {
+    toolId: row.tool_id as ToolId,
+    sessionId: String(row.session_id),
+    canonicalTitle: String(row.canonical_title),
+    nativeTitle: String(row.native_title),
+    isLocalAlias: row.is_local_alias === 1,
+    updatedAt: String(row.updated_at),
+  };
+}
+
 export class AgentBayLedger {
   private readonly db: DatabaseSync;
 
@@ -25,6 +36,15 @@ export class AgentBayLedger {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS session_aliases (
+        tool_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        canonical_title TEXT NOT NULL,
+        native_title TEXT NOT NULL,
+        is_local_alias INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (tool_id, session_id)
+      );
       CREATE TABLE IF NOT EXISTS projects (
         project_id TEXT PRIMARY KEY NOT NULL,
         name TEXT NOT NULL,
@@ -58,6 +78,36 @@ export class AgentBayLedger {
         created_at TEXT NOT NULL
       );
     `);
+  }
+
+  upsertSessionAlias(record: SessionAliasRecord): void {
+    this.db.prepare(`
+      INSERT INTO session_aliases
+        (tool_id, session_id, canonical_title, native_title, is_local_alias, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tool_id, session_id) DO UPDATE SET
+        canonical_title = excluded.canonical_title, native_title = excluded.native_title,
+        is_local_alias = excluded.is_local_alias, updated_at = excluded.updated_at
+    `).run(record.toolId, record.sessionId, record.canonicalTitle, record.nativeTitle,
+      Number(record.isLocalAlias), record.updatedAt);
+  }
+
+  getSessionAlias(toolId: ToolId, sessionId: string): SessionAliasRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM session_aliases WHERE tool_id = ? AND session_id = ?')
+      .get(toolId, sessionId);
+    return row && aliasFromRow(row);
+  }
+
+  listSessionAliases(): SessionAliasRecord[] {
+    return this.db.prepare('SELECT * FROM session_aliases ORDER BY tool_id, session_id').all().map(aliasFromRow);
+  }
+
+  latestArchiveSha(toolId: ToolId, source: string): string | undefined {
+    const row = this.db.prepare(`
+      SELECT sha256 FROM archive_manifests WHERE tool_id = ? AND original_path = ?
+      ORDER BY archived_at DESC, id DESC LIMIT 1
+    `).get(toolId, source);
+    return row && String(row.sha256);
   }
 
   upsertProject(mapping: ProjectMapping): void {
@@ -140,15 +190,13 @@ export class AgentBayLedger {
       WHERE project_id = ? AND (instr(original_path, ?) > 0 OR instr(archived_path, ?) > 0)
       ORDER BY id
     `).all(projectId, query, query);
-    return rows.map(row => ({
-      projectId: String(row.project_id),
-      toolId: row.tool_id as ArchiveManifestEntry['toolId'],
-      ...(row.session_id === null ? {} : { sessionId: String(row.session_id) }),
-      originalPath: String(row.original_path),
-      archivedPath: String(row.archived_path),
-      sha256: String(row.sha256),
-      archivedAt: String(row.archived_at),
-    }));
+    return rows.map(archiveFromRow);
+  }
+
+  listSessionArchives(toolId: ToolId, sessionId: string): ArchiveManifestEntry[] {
+    return this.db.prepare(`
+      SELECT * FROM archive_manifests WHERE tool_id = ? AND session_id = ? ORDER BY id
+    `).all(toolId, sessionId).map(archiveFromRow);
   }
 
   listAuthorizedProjects(): string[] {
@@ -211,4 +259,16 @@ export class AgentBayLedger {
   close(): void {
     this.db.close();
   }
+}
+
+function archiveFromRow(row: Record<string, unknown>): ArchiveManifestEntry {
+  return {
+    projectId: String(row.project_id),
+    toolId: row.tool_id as ArchiveManifestEntry['toolId'],
+    ...(row.session_id === null ? {} : { sessionId: String(row.session_id) }),
+    originalPath: String(row.original_path),
+    archivedPath: String(row.archived_path),
+    sha256: String(row.sha256),
+    archivedAt: String(row.archived_at),
+  };
 }
