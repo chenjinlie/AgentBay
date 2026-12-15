@@ -241,6 +241,31 @@ export class AgentBayLedger {
       entry.targetPath ?? null, entry.sha256 ?? null, entry.status, entry.error ?? null, entry.createdAt);
   }
 
+  recordLedgerMany(entries: LedgerEntry[]): void {
+    if (!entries.length) return;
+    const statement = this.db.prepare(`
+      INSERT INTO operation_ledger
+        (id, op_type, item_id, source_path, target_path, sha256, status, error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        op_type = excluded.op_type, item_id = excluded.item_id, source_path = excluded.source_path,
+        target_path = excluded.target_path, sha256 = excluded.sha256, status = excluded.status,
+        error = excluded.error, created_at = excluded.created_at
+      WHERE operation_ledger.status = 'pending'
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const entry of entries) {
+        statement.run(entry.id, entry.opType, entry.itemId ?? null, entry.sourcePath,
+          entry.targetPath ?? null, entry.sha256 ?? null, entry.status, entry.error ?? null, entry.createdAt);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   listLedgerEntries(limit?: number): LedgerEntry[] {
     return this.queryLedger(false, limit);
   }

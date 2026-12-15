@@ -483,7 +483,8 @@ function inspect(i) {
   const type = fileTypeInfo(i);
   const status = i.locked ? ['使用中','muted'] : i.staleArchive ? ['原文件已更新','red'] :
     i.archived ? ['已归档','green'] : ['未归档','orange'];
-  const openLocal = reveal => run(() => request('items/' + encodeURIComponent(i.itemId) + '/open', { reveal }), '正在打开…');
+  const openLocal = reveal => request('items/' + encodeURIComponent(i.itemId) + '/open', { reveal })
+    .catch(error => notice(error.message));
   const h = el('h2', 'grow clip', name);
   h.id = 'filename';
 
@@ -500,14 +501,13 @@ function inspect(i) {
     box('', el('small', '', '文件大小'), el('strong', '', bytes(i.sizeBytes))));
 
   drawer.replaceChildren(
-    box('line', h, closeButton(drawer)),
+    box('line', h, button('打开所在文件夹', () => openLocal(true), 'top-action'), closeButton(drawer)),
     box('line meta', badge(i.toolId), span(status[0], 'badge ' + status[1])),
     card,
     basic,
     box('line',
       button('预览文件内容', () => openPreview(i), 'primary'),
-      button('用本机软件打开', () => openLocal(false)),
-      button('打开所在文件夹', () => openLocal(true))),
+      button('用本机软件打开', () => openLocal(false))),
     box('error'),
     box('grow'),
     box('line',
@@ -518,14 +518,14 @@ function inspect(i) {
 function openPreview(i) {
   const url = 'items/' + encodeURIComponent(i.itemId);
   const type = fileTypeInfo(i);
-  const openLocal = reveal => run(() => request(url + '/open', { reveal }), '正在打开…');
+  const openLocal = reveal => request(url + '/open', { reveal }).catch(error => notice(error.message));
   const h = el('h2', 'grow clip', filename(i));
   h.id = 'viewerTitle';
   const body = box('preview', '正在读取预览…');
   viewer.replaceChildren(
     box('line', h, span(type.label, 'badge'), span(bytes(i.sizeBytes), 'size'),
+      button('打开所在文件夹', () => openLocal(true), 'top-action'),
       button('用本机软件打开', () => openLocal(false), 'primary'),
-      button('打开所在文件夹', () => openLocal(true)),
       closeButton(viewer)),
     box('error'),
     body);
@@ -548,6 +548,20 @@ function openPreview(i) {
   }).catch(error => { body.textContent = error.message; });
 }
 
+function applyCleanResult(r) {
+  const gone = new Set(r.removedItemIds || []);
+  modal.close();
+  drawer.close();
+  viewer.close();
+  selected.clear();
+  $('batch').hidden = true;
+  if (!gone.size) return;
+  data.items = data.items.filter(i => !gone.has(i.itemId));
+  data.overview.trashedBytes = (data.overview.trashedBytes || 0) + (r.trashedBytes || 0);
+  indexData(data);
+  render();
+}
+
 function trash(items) {
   run(async () => {
     const allowConfirmItems = items.some(i => i.riskTier === 'confirm' || backup(i));
@@ -568,7 +582,7 @@ function trash(items) {
       box('line end', button('取消', () => modal.close()), button('确认移入回收站', () => run(async () => {
         const r = await request('clean', { planId: plan.planId, allowConfirmItems });
         notice('已移入回收站 ' + r.trashedCount + ' 项 · 跳过 ' + r.skippedCount + ' 项 · 失败 ' + r.failedCount + ' 项');
-        await scan();
+        applyCleanResult(r);
       }, '正在移入回收站…'), 'danger', !accepted.length)));
   }, '正在核对文件…');
 }
@@ -586,11 +600,17 @@ function cleanup() {
   function section(name, list) {
     const rows = el('details');
     rows.append(el('summary', '', count(list) + ' 个文件 · ' + bytes(size(list))));
-    for (const i of list) {
-      const b = button(i.displayPath, () => inspect(i), 'plain clip grow');
-      b.title = i.displayPath;
-      rows.append(box('line', selector([i], i.displayPath), b, span(i.locked ? '使用中' : bytes(i.sizeBytes))));
-    }
+    let filled = false;
+    rows.ontoggle = () => {
+      if (!rows.open || filled) return;
+      filled = true;
+      for (const i of list) {
+        const b = button(i.displayPath, () => inspect(i), 'plain clip grow');
+        b.title = i.displayPath;
+        rows.append(box('line', selector([i], i.displayPath), b, span(i.locked ? '使用中' : bytes(i.sizeBytes))));
+      }
+      updateSelection();
+    };
     return box('section', el('label', '', selector(list, name), name), rows);
   }
   for (const id of Object.keys(aiTools)) {

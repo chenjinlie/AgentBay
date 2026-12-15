@@ -203,6 +203,50 @@ export function createServer(options: ServerOptions = {}) {
     };
   }
 
+  function removeSnapshotItems(trashedIds: string[]) {
+    if (!snapshot || !trashedIds.length) return [] as string[];
+    const trashed = new Set(trashedIds);
+    const removed = new Set(trashedIds);
+    const trashedDirs = snapshot.items
+      .filter(item => trashed.has(item.itemId) && item.isDirectoryGroup)
+      .map(item => path.resolve(item.path));
+    if (trashedDirs.length) {
+      for (const item of snapshot.items) {
+        if (removed.has(item.itemId)) continue;
+        const target = path.resolve(item.path);
+        if (trashedDirs.some(dir => target === dir || target.startsWith(dir + path.sep))) removed.add(item.itemId);
+      }
+    }
+    const projectDelta = new Map<string, { count: number; bytes: number }>();
+    let pendingDelta = 0;
+    let reclaimDelta = 0;
+    for (const item of snapshot.items) {
+      if (!removed.has(item.itemId)) continue;
+      snapshot.registry.remove(item.itemId);
+      if (item.unarchivedWarning) pendingDelta++;
+      if (!item.locked && !item.unarchivedWarning && item.riskTier === 'safe' && !/backup/i.test(item.category)) {
+        reclaimDelta += item.sizeBytes;
+      }
+      for (const id of item.projectIds ?? []) {
+        const delta = projectDelta.get(id) ?? { count: 0, bytes: 0 };
+        delta.count++;
+        delta.bytes += item.sizeBytes;
+        projectDelta.set(id, delta);
+      }
+    }
+    snapshot.items = snapshot.items.filter(item => !removed.has(item.itemId));
+    snapshot.unclaimed = snapshot.unclaimed.filter(item => !removed.has(item.itemId));
+    snapshot.overview.pendingArchives = Math.max(0, snapshot.overview.pendingArchives - pendingDelta);
+    snapshot.overview.reclaimableBytes = Math.max(0, snapshot.overview.reclaimableBytes - reclaimDelta);
+    for (const project of snapshot.projects) {
+      const delta = projectDelta.get(project.projectId);
+      if (!delta) continue;
+      project.itemCount = Math.max(0, project.itemCount - delta.count);
+      project.sizeBytes = Math.max(0, project.sizeBytes - delta.bytes);
+    }
+    return [...removed];
+  }
+
   app.get('/api/overview', async () => overview());
   app.post('/api/scan', async (req, reply) => {
     if (req.body != null && !validBody(req.body, [])) return reply.code(400).send({ error: '无需扫描参数' });
@@ -537,11 +581,8 @@ export function createServer(options: ServerOptions = {}) {
         allowConfirmItems: body.allowConfirmItems === true,
       });
       trashedBytes += result.trashedBytes;
-      if (result.trashedCount) {
-        // A refresh failure must not hide the completed operation or permit stale IDs.
-        snapshot = await scan().catch(() => undefined);
-      }
-      return result;
+      const removedItemIds = result.trashedCount ? removeSnapshotItems(result.trashedItemIds) : [];
+      return { ...result, removedItemIds };
     } finally {
       busy = false;
     }

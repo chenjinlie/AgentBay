@@ -22,6 +22,7 @@ export class ScanRegistry {
   }
 
   getById(id: string) { return this.entries.get(id)?.item; }
+  remove(id: string) { this.entries.delete(id); }
   listAll() { return Array.from(this.entries.values(), e => e.item); }
   clear() { this.entries.clear(); }
 

@@ -296,6 +296,14 @@ test('authenticated scan, search, preview and cleanup use server-side IDs', asyn
   assert.equal((await app.inject({ url: '/api/overview', headers })).json().trashedBytes, 5);
   assert.equal(result.trashedBytes, 5);
   assert.equal(result.actualFreedBytes, 0);
+  assert.deepEqual(result.removedItemIds, [items[0].itemId]);
+  const afterSearch = await app.inject({ url: '/api/search?q=preview', headers });
+  assert.equal(afterSearch.statusCode, 200);
+  assert.equal(afterSearch.json().items.length, 0);
+  const afterPreview = await app.inject({
+    url: '/api/items/' + encodeURIComponent(items[0].itemId) + '/preview', headers,
+  });
+  assert.equal(afterPreview.statusCode, 404);
 });
 
 test('project target, verified archive, history and rescan', async t => {

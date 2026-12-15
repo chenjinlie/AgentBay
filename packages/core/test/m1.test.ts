@@ -172,14 +172,30 @@ test('trash failure stops the batch without deleting any source', async t => {
     },
   });
   assert.deepEqual(statuses(), ['failed']);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].length, 1);
+  assert.deepEqual(calls.map(paths => paths.length), [2, 1]);
   assert.equal(result.failedCount, 1);
   assert.equal(result.skippedCount, 1);
   assert.equal(result.trashedBytes, 0);
   assert.equal(result.actualFreedBytes, 0);
   assert.ok(result.errors.length);
   for (const file of files) assert.equal(await readFile(file, 'utf8'), '{}');
+});
+
+test('successful cleanup sends all paths in one recycle call and records them together', async t => {
+  const { add, scan, ledger, statuses } = await fixture(t);
+  await add('codex/cache/a', '123');
+  await add('workbuddy/cache/b', '4567');
+  const { items, registry, allowedRoots } = await scan();
+  const plan = createDryRunPlan(registry, items.map(item => item.itemId));
+  const calls: string[][] = [];
+  const result = await executeTrashClean(plan, registry, ledger, {
+    allowedRoots, trashFn: async paths => { calls.push(paths); },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].length, 2);
+  assert.equal(result.trashedCount, 2);
+  assert.equal(result.trashedItemIds.length, 2);
+  assert.deepEqual(statuses(), ['completed', 'completed']);
 });
 
 test('execution rechecks consent and newly acquired locks after preview', async t => {
