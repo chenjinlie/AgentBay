@@ -65,10 +65,91 @@ test('landing page exchanges token and strips query', async t => {
   assert.equal(css.statusCode, 200);
   assert.match(String(css.headers['content-type']), /text\/css/);
   for (const response of [page, script, css]) {
-    assert.equal(response.headers['content-security-policy'], "default-src 'self'");
+    assert.equal(response.headers['content-security-policy'],
+      "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'");
     assert.equal(response.headers['x-content-type-options'], 'nosniff');
+    assert.equal(response.headers['cache-control'], 'no-store');
+    assert.equal(response.headers['referrer-policy'], 'no-referrer');
+    assert.doesNotMatch(response.body, /innerHTML|outerHTML|insertAdjacentHTML/i);
   }
   assert.equal((await app.inject({ url: '/api/health', headers: session })).statusCode, 200);
+});
+
+test('item IDs allow text and directory previews, open and reveal while protecting secrets', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-items-'));
+  const root = path.join(homeDir, 'codex');
+  const rootOverrides = { codex: root, workbuddy: path.join(homeDir, 'wb'), antigravity: path.join(homeDir, 'ag') };
+  const calls: [string, boolean][] = [];
+  const { app } = createServer({
+    token, homeDir, rootOverrides, ledgerDbPath: ':memory:',
+    openFileFn: async (targetPath, reveal) => { calls.push([targetPath, reveal]); },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(homeDir, { recursive: true, force: true });
+  });
+  const source = path.join(root, 'plans', 'report.md');
+  const content = '报告 <b>demo</b>';
+  await mkdir(path.dirname(source), { recursive: true });
+  await writeFile(source, content);
+  const plans = path.dirname(source);
+  await writeFile(path.join(plans, 'large.txt'), 'a'.repeat(128 * 1024) + 'tail');
+  const image = Buffer.from([137, 80, 78, 71]);
+  await writeFile(path.join(plans, 'small.PNG'), image);
+  await writeFile(path.join(plans, 'large.jpg'), Buffer.alloc(4 * 1024 * 1024 + 1));
+  await mkdir(path.join(root, 'cache'));
+  await writeFile(path.join(root, 'cache', 'a.txt'), 'a');
+  await writeFile(path.join(root, 'cache', 'b.txt'), 'bc');
+  await writeFile(path.join(root, '.codex-global-state.json'), '{"key":"hidden-value"}');
+
+  const scan = await app.inject({ method: 'POST', url: '/api/scan', headers, payload: {} });
+  assert.equal(scan.statusCode, 200, scan.body);
+  const { items } = scan.json();
+  const itemUrl = (name: string) => {
+    const item = items.find((row: { displayPath: string }) => row.displayPath === name);
+    assert.ok(item, name);
+    return '/api/items/' + encodeURIComponent(item.itemId);
+  };
+  const file = itemUrl('plans/report.md');
+  const preview = await app.inject({ url: file + '/preview', headers });
+  assert.equal(preview.statusCode, 200, preview.body);
+  assert.equal(preview.json().content, content);
+  assert.equal(preview.json().truncated, false);
+  assert.equal(preview.json().kind, 'text');
+  const readPreview = async (name: string) =>
+    (await app.inject({ url: itemUrl('plans/' + name) + '/preview', headers })).json();
+  const large = await readPreview('large.txt');
+  assert.equal(large.truncated, true);
+  assert.equal(large.content, 'a'.repeat(128 * 1024));
+  const png = await readPreview('small.PNG');
+  assert.equal(png.kind, 'image');
+  assert.equal(png.dataUrl, 'data:image/png;base64,' + image.toString('base64'));
+  assert.equal((await readPreview('large.jpg')).kind, 'binary');
+  const directory = await app.inject({ url: itemUrl('cache') + '/preview', headers });
+  assert.equal(directory.statusCode, 200, directory.body);
+  assert.equal(directory.json().kind, 'directory');
+  assert.equal(directory.json().fileCount, 2);
+  assert.deepEqual(directory.json().entries.sort((a: { name: string }, b: { name: string }) =>
+    a.name.localeCompare(b.name)), [{ name: 'a.txt', sizeBytes: 1 }, { name: 'b.txt', sizeBytes: 2 }]);
+
+  const open = (url: string, payload: Record<string, unknown>) =>
+    app.inject({ method: 'POST', url: url + '/open', headers, payload });
+  assert.equal((await open(file, {})).statusCode, 200);
+  assert.equal((await open(file, { reveal: true })).statusCode, 200);
+  assert.equal((await open(file, { reveal: 'true' })).statusCode, 400);
+  assert.equal((await open(file, { path: source })).statusCode, 400);
+  const secret = itemUrl('.codex-global-state.json');
+  const denied = await app.inject({ url: secret + '/preview', headers });
+  assert.equal(denied.statusCode, 403);
+  assert.doesNotMatch(denied.body, /hidden-value/);
+  assert.equal((await open(secret, {})).statusCode, 403);
+  assert.equal((await open(secret, { reveal: true })).statusCode, 403);
+  await rm(plans, { recursive: true });
+  await symlink(path.join(root, 'cache'), plans, 'junction');
+  await writeFile(path.join(root, 'cache', 'report.md'), 'replacement');
+  assert.equal((await app.inject({ url: file + '/preview', headers })).statusCode, 403);
+  assert.equal((await open(file, {})).statusCode, 403);
+  assert.deepEqual(calls, [[source, false], [source, true]]);
 });
 
 test('authenticated scan, search, preview and cleanup use server-side IDs', async t => {
@@ -201,6 +282,7 @@ test('project target, verified archive, history and rescan', async t => {
   assert.equal(second.projects[0].name, 'Web demo');
   assert.ok(second.projects[0].archiveTargetDir);
   assert.equal(second.items[0].unarchivedWarning, false);
+  assert.equal(second.items[0].archived, true);
   assert.deepEqual(await api('/api/archives'), { projectIds: [projectId] });
   const { archives } = await api('/api/archives?projectId=' + projectId);
   assert.equal(archives.length, 1);

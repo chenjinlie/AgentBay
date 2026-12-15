@@ -1,8 +1,11 @@
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { lstat, open, opendir, readFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   AgentBayLedger, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
   applyRenames, generateHandoffCard, previewTemplateRenames,
+  assertPathWithinAllowedRoots, rejectSymlinkOrJunction, isRedirectStub,
   type SessionRecord, type DryRunPlan, type ToolId,
 } from '@agentbay/core';
 import { randomBytes } from 'node:crypto';
@@ -20,6 +23,66 @@ interface ServerOptions {
   antigravityRenameFn?: (sessionId: string, title: string) => Promise<void>;
   codexRenameFn?: (sessionId: string, title: string) => Promise<void>;
   trashFn?: (paths: string[]) => Promise<void>;
+  openFileFn?: (targetPath: string, reveal: boolean) => Promise<void>;
+}
+
+async function openFile(targetPath: string, reveal: boolean) {
+  const [command, args]: [string, string[]] = process.platform === 'win32'
+    ? ['explorer.exe', [reveal ? '/select,' + targetPath : targetPath]]
+    : process.platform === 'darwin'
+      ? ['open', reveal ? ['-R', targetPath] : [targetPath]]
+      : ['xdg-open', [reveal ? path.dirname(targetPath) : targetPath]];
+  const child = spawn(command, args, { detached: true, stdio: 'ignore', shell: false });
+  child.unref();
+  await once(child, 'spawn');
+}
+
+async function directoryEntries(root: string) {
+  const entries: { name: string; sizeBytes: number }[] = [];
+  const dirs = [root];
+  while (dirs.length) {
+    const dir = dirs.pop()!;
+    await rejectSymlinkOrJunction(dir);
+    for await (const entry of await opendir(dir)) {
+      if (entry.isSymbolicLink()) continue;
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) dirs.push(file);
+      if (!entry.isFile()) continue;
+      const stat = await lstat(file).catch(() => undefined);
+      if (!stat?.isFile() || await isRedirectStub(file)) continue;
+      entries.push({ name: path.relative(root, file).split(path.sep).join('/'), sizeBytes: stat.size });
+      if (entries.length === 60) return entries;
+    }
+  }
+  return entries;
+}
+
+const imageTypes = new Map([
+  ['.png', 'image/png'], ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'], ['.webp', 'image/webp'],
+]);
+// Only these groups have per-file archive checks in core/adapters.ts.
+const archiveFolders = /(^|\/)(brain|sessions|attachments|plans|generated_images|artifact-index|file-history|workspace)\//i;
+const textExtension = /^\.(md|markdown|txt|json|jsonl|ts|tsx|js|jsx|mjs|cjs|py|sql|csv|ya?ml|xml|html?|css|log|sh|ps1|toml|ini|rs|go|java|c|h|cpp|cs|rb|php|vue)$/i;
+
+async function filePreview(targetPath: string, sizeBytes: number) {
+  const extension = path.extname(targetPath).toLowerCase();
+  const mimeType = imageTypes.get(extension);
+  const limit = mimeType ? 4 * 1024 * 1024 : 128 * 1024;
+  if (mimeType ? sizeBytes > limit : !textExtension.test(extension)) {
+    return { kind: 'binary', message: '该格式暂不支持页内预览，请点击「用本机软件打开」查看。' };
+  }
+  const handle = await open(targetPath, 'r');
+  try {
+    const data = Buffer.alloc(Math.min(sizeBytes, limit));
+    const { bytesRead } = await handle.read(data);
+    const bytes = data.subarray(0, bytesRead);
+    if (mimeType) return { kind: 'image', mimeType, dataUrl: 'data:' + mimeType + ';base64,' + bytes.toString('base64') };
+    const truncated = bytesRead < sizeBytes;
+    return { kind: 'text', content: new TextDecoder().decode(bytes, { stream: truncated }), truncated };
+  } finally {
+    await handle.close();
+  }
 }
 
 function validBody(body: unknown, keys: string[]): body is Record<string, unknown> {
@@ -74,7 +137,7 @@ export function createServer(options: ServerOptions = {}) {
     reply.header('Cache-Control', 'no-store')
       .header('Referrer-Policy', 'no-referrer')
       .header('X-Content-Type-Options', 'nosniff')
-      .header('Content-Security-Policy', "default-src 'self'");
+      .header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'");
   });
 
   app.addHook('onRequest', createSecurityHook({
@@ -129,14 +192,23 @@ export function createServer(options: ServerOptions = {}) {
       snapshot = await scanAllTools({
         homeDir: options.homeDir, rulesDir: options.rulesDir, rootOverrides: options.rootOverrides, ledger,
       });
+      const scanLedger = ledger;
+      const items = snapshot.items.map(item => {
+        const fields = displayItem(item);
+        const archived = item.isDirectoryGroup
+          ? archiveFolders.test(fields.displayPath + '/') && item.unarchivedWarning === false
+          : scanLedger.hasArchive(item.toolId, item.path);
+        return { ...fields, isDirectoryGroup: !!item.isDirectoryGroup, archived };
+      });
       return {
         overview: overview(),
         archivedCount: ledger.countArchives(),
         projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir }) =>
           ({ projectId, name, itemCount, sizeBytes, sessionCount,
             archiveTargetDir: archiveTargetDir && portablePath(archiveTargetDir) })),
-        unclaimed: snapshot.unclaimed.map(displayItem),
-        ...searchWorkspace(snapshot, ''),
+        unclaimed: items.filter(item => item.projectId === 'unclaimed'),
+        items,
+        sessions: searchWorkspace({ ...snapshot, items: [] }, '').sessions,
       };
     } finally {
       busy = false;
@@ -147,6 +219,45 @@ export function createServer(options: ServerOptions = {}) {
     const q = req.query.q ?? '';
     if (typeof q !== 'string') return reply.code(400).send({ error: '搜索参数无效' });
     return snapshot ? searchWorkspace(snapshot, q) : { items: [], sessions: [] };
+  });
+
+  async function resolveItem(itemId: string) {
+    if (!snapshot || busy) return { status: 409, error: '请先完成扫描' };
+    const item = snapshot.registry.getById(itemId);
+    if (!item) return { status: 404, error: '未找到扫描条目' };
+    if (item.riskTier === 'protected') return { status: 403, error: '受保护条目禁止访问' };
+    try {
+      const targetPath = assertPathWithinAllowedRoots(item.path, snapshot.allowedRoots);
+      await rejectSymlinkOrJunction(targetPath);
+      const stat = await lstat(targetPath);
+      if (stat.isDirectory() || (stat.isFile() && !item.isDirectoryGroup)) return { item, targetPath, stat };
+    } catch {
+      // Keep system errors and absolute paths out of responses.
+    }
+    return { status: 403, error: '条目已失效或不可访问' };
+  }
+
+  app.get<{ Params: { itemId: string } }>('/api/items/:itemId/preview', async (req, reply) => {
+    const result = await resolveItem(req.params.itemId);
+    if (result.status !== undefined) return reply.code(result.status).send({ error: result.error });
+    const { item, targetPath, stat } = result;
+    const base = { fileName: path.basename(targetPath), displayPath: displayItem(item).displayPath };
+    if (stat.isDirectory()) {
+      const entries = await directoryEntries(targetPath);
+      return { ...base, kind: 'directory', fileCount: item.fileCount ?? entries.length, sizeBytes: item.sizeBytes, entries };
+    }
+    return { ...base, sizeBytes: stat.size, ...await filePreview(targetPath, stat.size) };
+  });
+
+  app.post<{ Params: { itemId: string } }>('/api/items/:itemId/open', async (req, reply) => {
+    const body = req.body ?? {};
+    if (!validBody(body, ['reveal']) || (body.reveal !== undefined && typeof body.reveal !== 'boolean')) {
+      return reply.code(400).send({ error: '打开参数无效' });
+    }
+    const result = await resolveItem(req.params.itemId);
+    if (result.status !== undefined) return reply.code(result.status).send({ error: result.error });
+    await (options.openFileFn ?? openFile)(result.targetPath, body.reveal === true);
+    return { ok: true };
   });
 
   function safeTarget(value: unknown) {

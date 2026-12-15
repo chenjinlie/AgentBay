@@ -3,97 +3,44 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>AgentBay · 工程整理台</title>
+  <title>AgentBay · AI 文档与空间整理台</title>
   <link rel="stylesheet" href="/assets/styles.css">
   <script defer src="/assets/app.js"></script>
 </head>
 <body>
+  <aside id="sidebar">
+    <div class="brand">
+      <button id="hideMenu" aria-label="关闭导航">×</button>
+      <svg width="38" height="38" viewBox="0 0 40 40" aria-hidden="true">
+        <rect width="40" height="40" rx="12" fill="#2563eb"/>
+        <path d="M7 26 17 9h6L13 26z" fill="white"/>
+        <path d="m21 17 4-6 9 15h-7z" fill="#93c5fd"/>
+        <path d="M7 29q6-4 13-1t13-1" stroke="white" stroke-width="3" fill="none" stroke-linecap="round"/>
+      </svg>
+      <div>AgentBay<small>AI 文档与空间整理台</small></div>
+    </div>
+    <nav id="modes" aria-label="工作区"></nav>
+    <div id="filters"></div>
+    <div id="scopes"></div>
+    <button id="history">对话改名 · 续聊与历史</button>
+  </aside>
   <main>
     <header>
-      <div><h1><span class="mark" aria-hidden="true"></span>AgentBay <small>工程整理台</small></h1>
-        <p id="summary">扫描本机工具目录，查看项目与可清理文件。</p>
-      </div>
-      <button id="scan" class="primary">立即扫描</button>
+      <button id="menu" aria-label="切换导航">☰</button>
+      <div class="grow"><h1 id="title">全部项目</h1><small id="summary">正在查找本机文档…</small></div>
+      <label class="search"><i class="icon searchIcon"></i><input id="search" type="search" placeholder="搜索文档名、项目或对话…" aria-label="搜索文档名、项目或对话"></label>
+      <button id="scan"><i class="icon refresh"></i>重新扫描</button>
+      <button id="theme"></button>
     </header>
-    <dl>
-      <div><dt>已归档</dt><dd id="archived">—</dd></div>
-      <div><dt>已移入回收站</dt><dd id="trashed">—</dd><small>本次服务运行期间</small></div>
-      <div><dt>实际释放</dt><dd id="freed">—</dd><small>需清空系统回收站</small></div>
-    </dl>
-    <input id="search" type="search" placeholder="搜索所有项目中的会话、文件或路径" aria-label="全局搜索" disabled>
-    <p id="status" role="status"></p>
-    <section id="archiveResult" hidden aria-live="polite">
-      <h2>归档结果</h2>
-      <p id="stats"></p><p class="path" id="manifest"></p>
-      <details><summary>交接通知</summary><pre id="notice"></pre></details>
-      <button id="copy">一键复制告知文本</button>
-    </section>
-    <section class="desk">
-      <nav aria-label="项目与分类"><h2>项目与分类</h2><div id="projects"></div></nav>
-      <article>
-        <div class="bar"><h2 id="scope">整理清单</h2><small id="counts"></small></div>
-        <div id="settings" hidden>
-          <div class="controls">
-            <input id="target" aria-label="归档目标目录" placeholder="输入归档目录，如 ~/Archives">
-            <button id="save">保存目录</button>
-          </div>
-          <p id="hint"></p>
-          <div class="controls">
-            <label>同名文件 <select id="conflict"><option value="version">保留新版本</option><option value="skip">跳过</option></select></label>
-            <label><input type="checkbox" id="stub" checked> 在源文件旁写入 .archived.md 指引</label>
-          </div>
-        </div>
-        <div id="list"><p>点击「立即扫描」开始整理。</p></div>
-        <footer><span id="selected">已选 0 项</span>
-          <button id="archive" disabled>归档选中产物（复制+校验）</button>
-          <button class="primary" id="preview" disabled>生成 Dry-Run 预演</button></footer>
-      </article>
-    </section>
-    <section id="governance" hidden>
-      <div class="bar"><h2>会话治理与续聊包</h2><small id="sessionCount"></small></div>
-      <div class="tools">
-        <div>
-          <label for="template">批量改名模板</label>
-          <input id="template" value="{MMDD}|{type}|{topic}" spellcheck="false">
-          <div class="controls">
-            <button id="renamePreview">预览批量改名</button>
-            <button id="renameApply" disabled>应用选中改名</button>
-          </div>
-          <p id="renameStatus" role="status"></p>
-          <div id="renameRows"></div>
-        </div>
-        <div id="editor">
-          <label for="session">选择续聊会话</label>
-          <select id="session"></select>
-          <div id="sessionInfo"></div>
-          <label>摘要<textarea id="brief" rows="2"></textarea></label>
-          <div class="notes">
-            <label>结论<textarea id="decisions" rows="2" placeholder="每行一条"></textarea></label>
-            <label>待办<textarea id="todos" rows="2" placeholder="每行一条"></textarea></label>
-          </div>
-          <div class="controls">
-            <button class="primary" id="handoff">生成续聊包</button>
-            <button id="copyHandoff" disabled>一键复制 Markdown</button>
-          </div>
-          <p id="handoffStatus" role="status"></p>
-          <pre id="markdown" hidden></pre>
-        </div>
-      </div>
-    </section>
-    <details id="history">
-      <summary>操作账本 / 归档记录</summary>
-      <div class="controls"><button id="ledger">最近 50 条操作</button>
-        <select id="archiveProject" aria-label="查看项目归档记录"></select></div>
-      <div id="records"></div>
-    </details>
-    <dialog aria-labelledby="title">
-      <h2 id="title">清理预演 · Dry-Run</h2>
-      <p id="totals"></p>
-      <div id="details"></div>
-      <p>移入回收站后仍占用磁盘空间。请核对路径，尤其是待确认文件。</p>
-      <footer><button id="cancel">取消</button><button class="primary" id="confirm">确认移入回收站</button></footer>
-    </dialog>
+    <div id="progress" role="status" hidden></div>
+    <div id="notice" role="status" hidden></div>
+    <div id="canvas">
+      <section id="actions"></section>
+      <section id="content"></section>
+    </div>
+    <div id="batch" hidden></div>
   </main>
+  <dialog id="drawer" aria-labelledby="filename"></dialog>
+  <dialog id="modal" aria-labelledby="caption"></dialog>
 </body>
 </html>
