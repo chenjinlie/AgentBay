@@ -1,0 +1,23 @@
+{
+  "name": "agentbay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.base.json --noEmit",
+    "build": "npm run --workspaces build",
+    "test": "npm run --workspaces --if-present test",
+    "dev:web": "npm --workspace @agentbay/web run dev",
+    "start:mcp": "npm --workspace @agentbay/mcp run start"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "@types/node": "^22.13.10"
+  }
+}

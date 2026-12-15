@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentBay tool scanning rules",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "toolId",
+    "displayName",
+    "roots",
+    "lockPatterns",
+    "rules"
+  ],
+  "properties": {
+    "toolId": {
+      "enum": [
+        "antigravity",
+        "codex",
+        "workbuddy"
+      ]
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1
+    },
+    "roots": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1
+    },
+    "lockPatterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pattern",
+          "riskTier",
+          "category",
+          "description"
+        ],
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "minLength": 1
+          },
+          "riskTier": {
+            "enum": [
+              "safe",
+              "confirm",
+              "history",
+              "protected"
+            ]
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

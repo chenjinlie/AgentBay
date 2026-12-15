@@ -1,0 +1,19 @@
+{
+  "name": "@agentbay/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@agentbay/core": "*",
+    "@modelcontextprotocol/sdk": "^1.11.0",
+    "zod": "^3.24.2"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --experimental-strip-types --test test/tools.test.ts",
+    "prebuild": "tsc -p ../core/tsconfig.json",
+    "pretypecheck": "tsc -p ../core/tsconfig.json",
+    "start": "npm run build --silent && node dist/index.js"
+  }
+}
