@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { lstat, open, readdir } from 'node:fs/promises';
+import { lstat, open, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { detectStaleArchives } from './staleness.js';
 import type { AgentBayLedger } from './ledger.js';
 import { classifyRelativePath, loadToolRules, type ToolRuleFile } from './rules.js';
@@ -228,7 +229,81 @@ function workspaceNames(meta: Record<string, unknown>, rel: string): string[] {
   const paths = [meta.cwd, meta.workspace, meta.workspacePath, meta.projectPaths, meta.workspaces]
     .flat().filter((v): v is string => typeof v === 'string' && !!v.trim());
   const folder = rel.match(/(?:^|\/)workspace\/([^/]+)(?:\/|$)/i)?.[1];
-  return paths.length ? paths : folder ? [folder] : [];
+  const validFolder = folder && !/^(sessions|tmp|cache|logs|__workbuddy_cli_.*)$/i.test(folder) ? folder : undefined;
+  return paths.length ? paths : validFolder ? [validFolder] : [];
+}
+
+function sanitizeTitle(value: unknown): string {
+  return typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120) : '';
+}
+
+interface ExternalSessionMeta {
+  title?: string;
+  cwd?: string;
+}
+
+async function loadExternalSessionMeta(toolId: ToolId, root: string): Promise<Map<string, ExternalSessionMeta>> {
+  const result = new Map<string, ExternalSessionMeta>();
+  try {
+    if (toolId === 'workbuddy') {
+      const dbPath = path.join(root, 'workbuddy.db');
+      const stat = await lstat(dbPath).catch(() => undefined);
+      if (!stat?.isFile()) return result;
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const rows = db.prepare('SELECT id, title, custom_title, cwd FROM sessions').all() as Array<{
+          id?: unknown; title?: unknown; custom_title?: unknown; cwd?: unknown;
+        }>;
+        for (const row of rows) {
+          if (typeof row.id !== 'string' || !row.id) continue;
+          const title = sanitizeTitle(row.custom_title) || sanitizeTitle(row.title);
+          const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? row.cwd.trim() : undefined;
+          if (title || cwd) result.set(row.id, { ...(title ? { title } : {}), ...(cwd ? { cwd } : {}) });
+        }
+      } finally {
+        db.close();
+      }
+    } else if (toolId === 'codex') {
+      const indexPath = path.join(root, 'session_index.jsonl');
+      const stat = await lstat(indexPath).catch(() => undefined);
+      if (!stat?.isFile() || stat.size > 8 * 1024 * 1024) return result;
+      const content = await readFile(indexPath, 'utf8');
+      for (const line of content.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const row = JSON.parse(line) as { id?: unknown; thread_name?: unknown };
+          if (typeof row.id !== 'string' || !row.id) continue;
+          const title = sanitizeTitle(row.thread_name);
+          if (title) result.set(row.id, { title });
+        } catch {
+          // Skip malformed index line.
+        }
+      }
+    }
+  } catch {
+    // Missing or locked metadata files never block scanning.
+  }
+  return result;
+}
+
+async function extractAntigravityTitle(file: string, rel: string): Promise<string> {
+  if (!/^brain\/[^/]+\/[^/]+\.(?:md|markdown)$/i.test(rel)) return '';
+  const handle = await open(file, 'r').catch(() => undefined);
+  if (!handle) return '';
+  try {
+    const buffer = Buffer.alloc(512);
+    const { bytesRead } = await handle.read(buffer);
+    const text = buffer.toString('utf8', 0, bytesRead).replace(/^\uFEFF/, '');
+    for (const line of text.split(/\r?\n/)) {
+      const match = line.match(/^\s*#+\s+(.+)$/);
+      if (match) return sanitizeTitle(match[1]);
+    }
+  } catch {
+    // Ignore unreadable artifact header.
+  } finally {
+    await handle.close();
+  }
+  return '';
 }
 
 function projectKey(workspace: string): string {
@@ -284,6 +359,7 @@ abstract class FileAdapter implements ToolAdapter {
     this.projectNames.clear();
     for (const root of new Set(roots)) {
       try { await rejectSymlinkOrJunction(root); } catch { continue; }
+      const extMeta = await loadExternalSessionMeta(this.toolId, root);
       const locks = await readLocks(this.toolId, root);
       const needsArchive = (file: string) => !this.options.ledger?.hasArchive(this.toolId, file);
       for await (const entry of walk(root, rules, needsArchive)) {
@@ -303,7 +379,10 @@ abstract class FileAdapter implements ToolAdapter {
         };
         const meta = !count && riskTier !== 'protected' && (sessionId || archiveFolders.test(rel))
           ? await metadata(file) : {};
-        const projectIds = workspaceNames(meta, rel).map(workspace => {
+        const ext = sessionId ? extMeta.get(sessionId) : undefined;
+        const workspaces = workspaceNames(meta, rel);
+        if (ext?.cwd && !workspaces.includes(ext.cwd)) workspaces.push(ext.cwd);
+        const projectIds = [...new Set(workspaces)].map(workspace => {
           const id = projectKey(workspace);
           this.projectNames.set(id, path.win32.basename(workspace) || id);
           return id;
@@ -313,14 +392,19 @@ abstract class FileAdapter implements ToolAdapter {
             toolId: this.toolId, sessionId, nativeTitle: '', canonicalTitle: sessionId,
             isLocalAlias: false, projectIds: [], updatedAt: '', locked,
           };
-          const title = meta.nativeTitle ?? meta.title ?? meta.sessionTitle;
-          if (typeof title === 'string' && title.trim() && !/[\\/\r\n]/.test(title)) {
-            session.nativeTitle = title.trim().slice(0, 160);
-            if (!session.isLocalAlias) session.canonicalTitle = session.nativeTitle;
+          const explicitTitle = sanitizeTitle(meta.nativeTitle) || sanitizeTitle(meta.title) || sanitizeTitle(meta.sessionTitle);
+          const resolvedTitle = explicitTitle || ext?.title || (
+            !session.nativeTitle && this.toolId === 'antigravity' && !count
+              ? (await extractAntigravityTitle(file, rel)) || (rel.endsWith('.metadata.json') ? sanitizeTitle(meta.summary) : '')
+              : ''
+          );
+          if (resolvedTitle && (explicitTitle || !session.nativeTitle)) {
+            session.nativeTitle = resolvedTitle;
+            if (!session.isLocalAlias) session.canonicalTitle = resolvedTitle;
           }
-          const alias = meta.canonicalTitle;
-          if (typeof alias === 'string' && alias.trim() && !/[\\/\r\n]/.test(alias)) {
-            session.canonicalTitle = alias.trim().slice(0, 160);
+          const alias = sanitizeTitle(meta.canonicalTitle);
+          if (alias) {
+            session.canonicalTitle = alias;
             session.isLocalAlias = true;
           }
           session.projectIds = [...new Set([...session.projectIds, ...projectIds])];
@@ -332,6 +416,7 @@ abstract class FileAdapter implements ToolAdapter {
         items.push(registry.register({
           toolId: this.toolId, path: file, displayPath: rel, sizeBytes: size,
           ...(count ? { fileCount: count, isDirectoryGroup: true } : {}),
+          ...(Number.isFinite(mtime) && mtime > 0 ? { modifiedAt: new Date(mtime).toISOString() } : {}),
           riskTier, category, sessionId, locked, projectIds: [...new Set(projectIds)],
           unarchivedWarning: entry.warning ?? (archiveFolders.test(rel) && needsArchive(file)),
         }, check));

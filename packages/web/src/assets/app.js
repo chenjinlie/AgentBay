@@ -5,8 +5,20 @@ const tools = { antigravity: 'Antigravity', codex: 'Codex', workbuddy: 'WorkBudd
 const search = $('search'), drawer = $('drawer'), modal = $('modal'), viewer = $('viewer');
 const modes = { projects: '按项目看', sessions: '按对话看', clean: '清理垃圾' };
 const sessionKey = s => s.toolId + ':' + s.sessionId;
-const titleOf = s => s.canonicalTitle && s.canonicalTitle !== s.sessionId
-  ? s.canonicalTitle : s.nativeTitle || '未命名对话 · ' + s.sessionId.slice(-6);
+const titleOf = s => {
+  if (s.canonicalTitle && s.canonicalTitle !== s.sessionId) return s.canonicalTitle;
+  if (s.nativeTitle) return s.nativeTitle;
+  const d = s.updatedAt ? new Date(s.updatedAt) : null;
+  const tag = d && !isNaN(d) ? (d.getMonth() + 1) + '月' + d.getDate() + '日' : '历史';
+  return '未命名对话（' + tag + '）';
+};
+const formatTime = iso => {
+  if (!iso) return '未知';
+  const d = new Date(iso);
+  if (isNaN(d)) return '未知';
+  const pad = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+};
 const filename = i => i.displayPath.split('/').at(-1);
 const count = list => list.reduce((sum, i) => sum + (i.fileCount ?? 1), 0);
 const size = list => list.reduce((sum, i) => sum + i.sizeBytes, 0);
@@ -124,8 +136,8 @@ async function run(task, message = '正在处理…') {
 
 function isDocument(item) {
   if (backup(item) || /^(state|cache|logs?|telemetry|database|config|settings|sessions|crashes|temp|runtime|plugins|identity)$/i.test(item.category)) return false;
-  if (/(^|\/)(\.system_generated|browser_sandbox|\.user_uploaded|file-history|blobs|node_modules|changes-detail|changes-index|artifact-index|tasks|conversations|archived_sessions|presence|__workbuddy_cli_[^/]*)(\/|$)/i.test(item.displayPath)) return false;
-  if (/(^|\/)(step_\d+(_hud)?\.(json|txt|png)|.*\.metadata\.json|.*\.resolved(\.\d+)?|.*\.(pb|bin|jsonl|lock|sqlite|db|wal|shm))$/i.test(item.displayPath)) return false;
+  if (/(^|\/)(\.system_generated|browser_sandbox|\.user_uploaded|file-history|blobs|node_modules|changes-detail|changes-index|artifact-index|tasks|conversations|archived_sessions|presence|workspace\/sessions|modify_backup|__workbuddy_cli_[^/]*)(\/|$)/i.test(item.displayPath)) return false;
+  if (/(^|\/)(step_\d+(_hud)?\.(json|txt|png)|.*\.metadata\.json|.*\.resolved(\.\d+)?|snapfile|\.modify_backup_meta|excluded_backup_roots\.json|permission\.json|center\.backup\.lock|.*\.(pb|bin|jsonl|lock|sqlite|db|wal|shm))$/i.test(item.displayPath)) return false;
   if (item.isDirectoryGroup) return true;
   return /\.(md|markdown|txt|pdf|docx?|xlsx?|pptx?|csv|html?|json|ya?ml|xml|sql|py|[jt]sx?|css|vue|sh|ps1|png|jpe?g|gif|webp|svg|zip)$/i.test(item.displayPath);
 }
@@ -385,42 +397,35 @@ function popup(title, ...children) {
 function inspect(i) {
   const name = filename(i);
   const type = fileTypeInfo(i);
-  const session = i.sessionId ? sessions.get(sessionKey(i)) : undefined;
-  const projectNames = i.projectIds.map(id => projects.get(id)?.name).filter(Boolean).join('、') || '未归类文档';
-  const statusText = i.locked ? '使用中（会话进行中，暂不可归档或删除）' : i.staleArchive ? '原文件已更新' :
-    i.archived ? '已归档' : '未归档';
+  const status = i.locked ? ['使用中','muted'] : i.staleArchive ? ['原文件已更新','red'] :
+    i.archived ? ['已归档','green'] : ['未归档','orange'];
   const openLocal = reveal => run(() => request('items/' + encodeURIComponent(i.itemId) + '/open', { reveal }), '正在打开…');
   const h = el('h2', 'grow clip', name);
   h.id = 'filename';
 
   const card = el('button', 'file-card',
     box('tile ' + type.kind, icon(type.kind)),
-    box('grow', el('strong', 'clip', name), el('small', '', type.label + ' · ' + bytes(i.sizeBytes))),
+    box('grow', el('strong', 'clip', name), el('small', '', type.label)),
     span('点击预览', 'badge'));
   card.type = 'button';
   card.onclick = () => openPreview(i);
 
-  const meta = box('meta-list',
-    ...[
-      ['文件名称', name],
-      ['文件类型', type.label + (i.isDirectoryGroup ? ' · 共 ' + i.fileCount + ' 个文件' : '')],
-      ['文件大小', bytes(i.sizeBytes)],
-      ['归档状态', statusText],
-      ['来源工具', tools[i.toolId]],
-      ['所属项目', projectNames],
-      ['所属对话', session ? titleOf(session) : '未关联对话'],
-      ['所在位置', i.displayPath],
-    ].map(([label, value]) => box('meta-row', span(label, 'meta-label'), span(value, 'meta-value'))));
+  const basic = box('basic-info',
+    box('', el('small', '', '文件名'), el('strong', '', name)),
+    box('', el('small', '', '修改时间'), el('strong', '', formatTime(i.modifiedAt))),
+    box('', el('small', '', '文件大小'), el('strong', '', bytes(i.sizeBytes))));
 
   drawer.replaceChildren(
     box('line', h, closeButton(drawer)),
+    box('line meta', badge(i.toolId), span(status[0], 'badge ' + status[1])),
     card,
+    basic,
     box('line',
       button('预览文件内容', () => openPreview(i), 'primary'),
       button('用本机软件打开', () => openLocal(false)),
       button('打开所在文件夹', () => openLocal(true))),
     box('error'),
-    meta,
+    box('grow'),
     box('line',
       button('归档此文档', () => archive([i]), '', i.locked),
       button('删除（移入回收站）', () => trash([i]), 'danger', i.locked)));

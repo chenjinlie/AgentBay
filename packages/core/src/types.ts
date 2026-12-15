@@ -22,6 +22,7 @@ export interface ScanItem {
   projectId?: string;
   sessionId?: string;
   locked: boolean;
+  modifiedAt?: string;
   unarchivedWarning?: boolean;
   staleArchive?: boolean;
 }
