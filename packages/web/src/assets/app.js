@@ -483,8 +483,9 @@ function inspect(i) {
   const type = fileTypeInfo(i);
   const status = i.locked ? ['使用中','muted'] : i.staleArchive ? ['原文件已更新','red'] :
     i.archived ? ['已归档','green'] : ['未归档','orange'];
+  const fail = message => { const box = drawer.querySelector('.error'); if (box) box.textContent = message; else notice(message); };
   const openLocal = reveal => request('items/' + encodeURIComponent(i.itemId) + '/open', { reveal })
-    .catch(error => notice(error.message));
+    .catch(error => fail(error.message));
   const h = el('h2', 'grow clip', name);
   h.id = 'filename';
 
@@ -516,9 +517,12 @@ function inspect(i) {
   drawer.showModal();
 }
 function openPreview(i) {
+  // Keep only one dialog on screen; a drawer left behind a modal preview looks visible but ignores clicks.
+  drawer.close();
   const url = 'items/' + encodeURIComponent(i.itemId);
   const type = fileTypeInfo(i);
-  const openLocal = reveal => request(url + '/open', { reveal }).catch(error => notice(error.message));
+  const fail = message => { const box = viewer.querySelector('.error'); if (box) box.textContent = message; else notice(message); };
+  const openLocal = reveal => request(url + '/open', { reveal }).catch(error => fail(error.message));
   const h = el('h2', 'grow clip', filename(i));
   h.id = 'viewerTitle';
   const body = box('preview', '正在读取预览…');

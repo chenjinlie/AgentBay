@@ -27,13 +27,24 @@ interface ServerOptions {
   openFileFn?: (targetPath: string, reveal: boolean) => Promise<void>;
 }
 
+export function openInvocation(targetPath: string, reveal: boolean, platform: NodeJS.Platform = process.platform) {
+  if (platform === 'win32') {
+    // explorer.exe does not accept a whole `/select,path` argument wrapped in quotes once the
+    // path contains spaces. The switch and the quoted path must reach the command line verbatim.
+    const quoted = '"' + targetPath + '"';
+    return { command: 'explorer.exe', args: [reveal ? '/select,' + quoted : quoted], verbatim: true };
+  }
+  if (platform === 'darwin') {
+    return { command: 'open', args: reveal ? ['-R', targetPath] : [targetPath], verbatim: false };
+  }
+  return { command: 'xdg-open', args: [reveal ? path.dirname(targetPath) : targetPath], verbatim: false };
+}
+
 async function openFile(targetPath: string, reveal: boolean) {
-  const [command, args]: [string, string[]] = process.platform === 'win32'
-    ? ['explorer.exe', [reveal ? '/select,' + targetPath : targetPath]]
-    : process.platform === 'darwin'
-      ? ['open', reveal ? ['-R', targetPath] : [targetPath]]
-      : ['xdg-open', [reveal ? path.dirname(targetPath) : targetPath]];
-  const child = spawn(command, args, { detached: true, stdio: 'ignore', shell: false });
+  const { command, args, verbatim } = openInvocation(targetPath, reveal);
+  const child = spawn(command, args, {
+    detached: true, stdio: 'ignore', shell: false, windowsVerbatimArguments: verbatim,
+  });
   child.unref();
   await once(child, 'spawn');
 }

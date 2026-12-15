@@ -4,11 +4,21 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { createServer } from '../dist/server.js';
+import { createServer, openInvocation } from '../dist/server.js';
 
 const host = '127.0.0.1:4318';
 const token = 'test-token';
 const headers = { host, 'x-agentbay-token': token };
+
+test('Windows open and reveal keep paths with spaces in one quoted argument', () => {
+  const file = 'C:\\Work\\My Folder\\slides 2026.pptx';
+  assert.deepEqual(openInvocation(file, true, 'win32'), {
+    command: 'explorer.exe', args: ['/select,"' + file + '"'], verbatim: true,
+  });
+  assert.deepEqual(openInvocation(file, false, 'win32'), {
+    command: 'explorer.exe', args: ['"' + file + '"'], verbatim: true,
+  });
+});
 
 test('rejects invalid credentials, hosts and origins', async t => {
   const { app } = createServer({ token, ledgerDbPath: ':memory:' });
