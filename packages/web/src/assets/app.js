@@ -35,7 +35,7 @@ let data, projects, sessions, docs, garbage, scope = '', mode = 'projects';
 let showTemporary = localStorage.getItem('showTemporaryProjects') === 'true';
 let onlyWithDocs = false, page = 0, busy = false;
 let docType = 'doc', tool = '', statusFilter = '', order = 'size';
-let conflict = 'version', stub = true, selectionControls = [];
+let conflict = 'version', stub = false, selectionControls = [];
 
 function bytes(n) {
   let unit = 0;
@@ -109,7 +109,11 @@ async function request(path, body, method = 'POST') {
     method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(response.status === 401 ? '请重新从终端登录。' : result.error || '请求失败，请重试');
+  if (!response.ok) {
+    const error = new Error(response.status === 401 ? '请重新从终端登录。' : result.error || '请求失败，请重试');
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
@@ -185,7 +189,27 @@ function indexData(snapshot) {
   } else if (mode === 'projects' && !projects.has(scope)) scope = '';
 }
 
-async function scan() {
+async function loadScan(reuse) {
+  const started = Date.now();
+  const progress = $('progress');
+  const timer = setInterval(() => {
+    const seconds = Math.floor((Date.now() - started) / 1000);
+    progress.textContent = '正在等待后台任务和扫描完成 · ' + seconds + ' 秒，请勿重复归档或重启服务';
+  }, 1000);
+  try {
+    for (;;) {
+      try { return await request(reuse ? 'scan?reuse=1' : 'scan', {}); }
+      catch (error) {
+        // Older servers reject scans while a different tab is archiving. Only retry the scan.
+        if (error.status !== 409 || error.message !== '操作进行中') throw error;
+        if (Date.now() - started > 300000) throw new Error('后台操作仍在进行，请稍后点击重新扫描，无需重复归档。');
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+    }
+  } finally { clearInterval(timer); }
+}
+
+async function scan(reuse = false) {
   drawer.close();
   modal.close();
   viewer.close();
@@ -194,7 +218,7 @@ async function scan() {
   $('actions').replaceChildren();
   $('content').replaceChildren(...Array.from({length: 6}, () => box('skeleton')));
   try {
-    indexData(await request('scan', {}));
+    indexData(await loadScan(reuse));
     render();
   } catch (error) {
     data = null;
@@ -318,7 +342,11 @@ function render() {
     const label = project ? (project.isScanDir ? '本地项目' : '关联项目') + ' · ' +
       (project.sessionCount || 0) + ' 个对话' : '项目与文档';
     $('actions').append(box('line', el('h3', 'grow', label),
-      project && project.projectId !== 'unclaimed' ? button('汇总项目产出', () => collectOutputs(project), 'primary') : null,
+      project && project.projectId !== 'unclaimed' ? button('归档全部项目资料', () => run(async () => {
+        const materials = await request('projects/' + encodeURIComponent(project.projectId) + '/materials');
+        collectOutputs(project, materials);
+      }, '正在读取项目资料…'), 'primary') : null,
+      project && project.projectId !== 'unclaimed' ? button('汇总项目产出', () => collectOutputs(project)) : null,
       addDirectoryButton()));
   }
   if (mode === 'sessions' && !scope) {
@@ -399,7 +427,7 @@ function documents(items) {
   page = Math.min(page, Math.max(0, Math.ceil(rows.length / limit) - 1));
   const current = rows.slice(page * limit, (page + 1) * limit);
   const chips = box('chips');
-  const labels = { doc: '文档产出', image: '图片媒体', code: '代码与数据', all: '全部类型' };
+  const labels = { doc: '文档', image: '图片媒体', code: '代码与数据', all: '全部类型' };
   for (const [id, name] of Object.entries(labels)) {
     const b = button(name, () => { docType = id; page = 0; render(); }, docType === id ? 'active' : '');
     b.append(span(count(groups[id]), 'count'));
@@ -826,9 +854,87 @@ async function modelSuggestions(task, ids, projectId) {
   return results;
 }
 
-function collectOutputs(project) {
-  const groups = { output: [], review: [], source: [], archived: [] };
-  for (const item of data.items) {
+
+function downloadMaterialReport(project, records) {
+  const escape = value => String(value ?? '').replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\\`*_{}[\]()<>#+.!|~&=-]/g, '\\$&');
+  const lines = ['# ' + escape(project.name) + ' · 项目资料分析', '',
+    '导出于 ' + formatTime(new Date()) + '，共 ' + records.size + ' 份。仅包含已分析的文件。', '',
+    '模型判断仅供参考。Office 和 PDF 只分析元数据。归档时保留原件。', ''];
+  for (const { item, result, model, time } of records.values()) {
+    lines.push('## ' + escape(item.displayPath), '',
+      '- 来源工具 · ' + escape(tools[item.toolId]) + ' · 修改时间 ' + formatTime(item.modifiedAt),
+      '- 分析模型 · ' + escape(model) + ' · 分析时间 ' + time);
+    if (result.error) lines.push('- 分析失败 · ' + escape(result.error));
+    else lines.push('- 来源判断 · ' + escape(result.origin), '- 时效性 · ' + escape(result.freshness),
+      '- 资料价值 · ' + escape(result.value), '- 依据 · ' + escape(result.reason));
+    lines.push('');
+  }
+  const link = el('a');
+  link.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' }));
+  link.download = project.name.replace(/[\\/:*?"<>|]/g, '_') + '_资料分析_' + Date.now() + '.md';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
+function materialAnalysis(project, chosen, recommendations, status, show) {
+  const records = new Map();
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    stop.disabled = true;
+    if (!stop.hidden) status.textContent = '已取消后续批次，当前批次完成后停止。';
+  };
+  modal.addEventListener('close', cancel, { once: true });
+  const stop = button('停止后续批次', cancel);
+  stop.hidden = true;
+  const save = button('下载分析 Markdown', () => downloadMaterialReport(project, records), '', true);
+  const start = button('AI 分析所选资料', async () => {
+    const items = [...chosen].sort((a, b) => filename(a).localeCompare(filename(b), 'zh-CN', { numeric: true }));
+    if (!items.length) { status.textContent = '请先勾选资料。'; return; }
+    start.disabled = true;
+    cancelled = false;
+    let done = 0, failed = 0;
+    try {
+      const config = await request('ai?task=archive');
+      if (cancelled || !modal.open) return;
+      if (!config.origin) throw new Error('请先在左下角「系统设置」中完成大模型配置。');
+      if (!window.confirm('将发送所选 ' + items.length + ' 份资料的文件名、大小、修改时间、来源线索及可读文本片段（每份最多 750 字）到 ' +
+          config.origin + ' 的归档模型 ' + config.model + '。Office 和 PDF 只发送元数据。可能涉及敏感信息和费用。分析不会改变勾选或删除原件。是否继续？')) return;
+      stop.hidden = stop.disabled = false;
+      for (let offset = 0; offset < items.length && !cancelled && modal.open; offset += 20) {
+        const batch = items.slice(offset, offset + 20);
+        status.textContent = '已分析 ' + done + ' / ' + items.length + ' 份 · 失败 ' + failed + ' 份，正在处理下一批…';
+        const { results } = await request('ai/materials', { projectId: project.projectId,
+          ids: batch.map(i => i.itemId), revision: config.revision });
+        const byId = new Map(results.map(row => [row.itemId, row]));
+        for (const item of batch) {
+          const result = byId.get(item.itemId) ?? { error: '未返回分析结果' };
+          if (result.error) failed++;
+          records.set(item.itemId, { item, result, model: config.model, time: formatTime(new Date()) });
+          recommendations.set(item.itemId, result.error ? '分析失败 · ' + result.error :
+            [result.category, '来源判断 ' + result.origin, '时效性 ' + result.freshness, '资料价值 ' + result.value, result.reason].join(' · '));
+        }
+        done += batch.length;
+        save.disabled = false;
+      }
+      status.textContent = (cancelled ? '已停止' : '已完成') + ' · 已处理 ' + done + ' / ' + items.length +
+        ' 份 · 失败 ' + failed + ' 份。勾选不变，可在归档前下载分析记录。';
+    } catch (error) {
+      status.textContent = '分析暂停，已处理 ' + done + ' 份。' + error.message + ' 仍可继续归档。';
+    } finally {
+      start.disabled = false;
+      stop.hidden = true;
+      if (done && modal.open) show();
+    }
+  });
+  return { controls: box('line', start, stop, save), cancel };
+}
+
+function collectOutputs(project, materials) {
+  const title = materials ? '归档全部项目资料' : '汇总项目产出';
+  const groups = materials ? { all: materials.items } : { output: [], review: [], source: [], archived: [] };
+  if (!materials) for (const item of data.items) {
     if (!item.projectIds?.includes(project.projectId) || item.output.kind === 'excluded') continue;
     const kind = item.archived && !item.staleArchive ? 'archived' :
       item.output.kind === 'output' && item.projectIds.length > 1 ? 'review' : item.output.kind;
@@ -850,25 +956,28 @@ function collectOutputs(project) {
     aiStatus.textContent = '已获得 ' + valid + ' 条建议，勾选保持不变。请核对后复制。';
     show();
   }));
-  const defaults = groups.output.filter(available);
+  const defaults = (materials ? groups.all : groups.output).filter(available);
   const chosen = new Set(defaults);
+  const analysis = materials && materialAnalysis(project, chosen, recommendations, aiStatus, show);
   const target = field('项目归档文件夹', project.draft ?? project.archiveTargetDir ?? '');
-  const labels = { output: '建议汇总', review: '待确认', source: '代码与工程文件', archived: '已归档' };
+  const labels = { all: '全部资料', output: '建议汇总', review: '待确认', source: '代码与工程文件', archived: '已归档' };
   const tabs = select(Object.entries(groups).map(([k, list]) => [k, labels[k] + ' · ' + list.length]),
-    Object.keys(groups).find(k => groups[k].length) || 'output', '文件分类');
+    Object.keys(groups).find(k => groups[k].length) || (materials ? 'all' : 'output'), '文件分类');
   const list = box('details'), total = el('strong', 'grow');
   const confirm = button('确认复制', () => run(async () => {
     const value = target.value.trim();
     if (!value || !chosen.size) throw new Error('请选择文件并填写项目归档文件夹');
+    analysis?.cancel();
     if (value !== project.archiveTargetDir) await saveTarget(project, value);
     const r = await request('archive', {
       projectId: project.projectId, itemIds: [...chosen].map(i => i.itemId),
+      ...(materials ? { projectMaterials: true } : {}),
       onConflict: 'version', writeRedirectStub: false, trashSourceAfterVerify: false
     });
-    notice('已汇总 ' + r.archivedCount + ' 份 · 跳过重复 ' + r.skippedDedupeCount +
+    notice((materials ? '已归档 ' : '已汇总 ') + r.archivedCount + ' 份 · 跳过 ' + (r.skippedDedupeCount + r.skippedConflictCount) +
       ' 份 · 失败 ' + r.failedCount + ' 份，原件保留');
     await scan();
-  }, '正在复制并校验项目产出…'), 'primary');
+  }, '正在复制并校验项目文件…'), 'primary');
   function update() {
     total.textContent = '已选 ' + chosen.size + ' 份 · ' + bytes(size([...chosen]));
     confirm.disabled = !chosen.size || !target.value.trim();
@@ -884,7 +993,7 @@ function collectOutputs(project) {
           if (yes) chosen.add(item); else chosen.delete(item);
           update();
         }, item.locked);
-        const reason = [tools[item.toolId], item.output.reason, item.projectIds.length > 1 && '关联多个项目',
+        const reason = [tools[item.toolId], materials ? item.archived && !item.staleArchive && '已归档' : item.output.reason, item.projectIds.length > 1 && '关联多个项目',
           item.staleArchive && '原件已更新', item.locked && '使用中', bytes(item.sizeBytes)].filter(Boolean).join(' · ');
         list.append(el('label', 'line detail', toggle, box('grow', item.displayPath, el('small', '', reason),
           recommendations.has(item.itemId) ? el('strong', '', recommendations.get(item.itemId)) : null)));
@@ -902,11 +1011,15 @@ function collectOutputs(project) {
   tabs.onchange = show;
   target.oninput = update;
   show();
-  popup('汇总项目产出 · ' + project.name,
-    el('small', '', '覆盖当前项目全部分页。只预选来源明确的新产出和更新版本，其他文件可手选。'),
-    box('line settings', tabs, button('只选建议项', () => {
+  popup(title + ' · ' + project.name,
+    el('small', '', materials
+      ? '已跨页选中当前项目可归档的关联文件和已添加本地目录中的资料，包含原始文件和 AI 产出，不受列表筛选影响。'
+      : '覆盖当前项目全部分页。只预选来源明确的新产出和更新版本，其他文件可手选。'),
+    ...(materials && !project.isScanDir ? [el('small', '', '还有未关联的文件？请先通过「添加本地项目目录」补充资料。')] : []),
+    ...(materials?.truncated ? [el('strong', 'orange', '扫描已达 5,000 份上限或部分目录无法读取，本次仅含已扫描资料。')] : []),
+    box('line settings', materials ? null : tabs, button(materials ? '全选' : '只选建议项', () => {
       chosen.clear(); defaults.forEach(i => chosen.add(i)); show();
-    }), button('清空选择', () => { chosen.clear(); show(); }), analyse), aiStatus, list,
+    }), button('清空选择', () => { chosen.clear(); show(); }), materials ? analysis.controls : analyse), aiStatus, list,
     el('small', '', '保存为此项目的归档文件夹。同名保留版本，原文件不变，不写入跳转说明。'), target,
     box('line', total, confirm));
 }
@@ -914,7 +1027,7 @@ function collectOutputs(project) {
 function archive(items) {
   const outputs = items.filter(isOutput);
   const others = count(items) - count(outputs);
-  const breakdown = '已选 ' + count(items) + ' 份：文档产出 ' + count(outputs) + ' 份 · 代码/图片/其他 ' + others + ' 份';
+  const breakdown = '已选 ' + count(items) + ' 份：文档 ' + count(outputs) + ' 份 · 代码/图片/其他 ' + others + ' 份';
   const picker = select([], '', '归档项目');
   const path = field('归档文件夹，例如 ~/Documents/AI 归档');
   const warning = box('orange', '所选文件来自不同项目，请按项目分别归档。');
@@ -931,15 +1044,19 @@ function archive(items) {
   const folder = field('归档子目录名', '归档_' + today);
   archiveMode.onchange = () => { folder.hidden = archiveMode.value !== 'folder'; };
   archiveMode.onchange();
-  const keepOnlyDocs = '仅归档文档产出（跳过代码/JSON与图片）';
+  const keepOnlyDocs = '仅归档文档（跳过代码/JSON与图片）';
   const autoTrash = '归档校验通过后自动将原文件移入回收站';
-  const trashSource = check(autoTrash, true, updateConfirm);
+  const trashSource = check(autoTrash, false, updateConfirm);
   const confirm = button('', () => run(async () => {
     const p = projects.get(picker.value);
     const subdir = archiveMode.value === 'folder' ? folder.value.trim() : '';
     if (!path.value.trim()) throw new Error('请填写归档文件夹。');
     if (archiveMode.value === 'folder' && (!subdir || /[\\/:*?"<>|]|\.$/.test(subdir))) {
       throw new Error('请输入一个有效的子目录名，不要包含路径。');
+    }
+    if (trashSource.checked) {
+      if (!window.confirm('归档校验后将把本次新复制的原件移入回收站（最多 ' + count(batch) + ' 份）。确定继续？')) return;
+      $('progress').textContent = '正在归档、校验并回收原件，处理期间请勿重复提交或重启服务…';
     }
     if (path.value.trim() !== p.archiveTargetDir) await saveTarget(p, path.value.trim());
     const targetDir = subdir ? p.archiveTargetDir.replace(/[\\/]+$/, '') + '/' + subdir : p.archiveTargetDir;
@@ -949,7 +1066,7 @@ function archive(items) {
       ' 份 · 失败 ' + r.failedCount + ' 份 · 原文件移入回收站 ' + r.trashedSourceCount + ' 份' +
       (r.trashFailedCount ? ' · 移入失败 ' + r.trashFailedCount + ' 份' : ''),
       r.handoffNoticeText && copyButton('复制告知对话文本', r.handoffNoticeText));
-    await scan();
+    await scan(r.refreshed === true);
   }, '正在复制并校验文件…'), 'primary');
   function updateConfirm() {
     confirm.textContent = '确认归档 ' + count(batch) + ' 份' + (trashSource.checked ? '，校验后回收原件' : '，保留原件');

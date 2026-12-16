@@ -1,3 +1,5 @@
+import { analyzeMaterials } from './materialAI.js';
+import os from 'node:os';
 import { answerExcerpt, documentExcerpt } from './excerpts.js';
 import { registerAiSettings } from './aiSettings.js';
 import { suggest } from './model.js';
@@ -9,7 +11,7 @@ import {
   AgentBayLedger, classifyProjectOutput, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
   applyRenames, generateHandoffCard, previewTemplateRenames,
   assertPathWithinAllowedRoots, rejectSymlinkOrJunction, isRedirectStub,
-  type SessionRecord, type DryRunPlan, type ToolId,
+  contains, projectKey, type ScanItem, type SessionRecord, type DryRunPlan, type ToolId,
 } from '@agentbay/core';
 import { randomBytes } from 'node:crypto';
 import Fastify from 'fastify';
@@ -262,34 +264,52 @@ export function createServer(options: ServerOptions = {}) {
   }
 
   app.get('/api/overview', async () => overview());
-  app.post('/api/scan', async (req, reply) => {
-    if (req.body != null && !validBody(req.body, [])) return reply.code(400).send({ error: '无需扫描参数' });
-    if (busy) return reply.code(409).send({ error: '操作进行中' });
+  function scanView() {
+    if (!snapshot) throw new Error('Scan unavailable');
+    const scanLedger = getLedger();
+    const items = snapshot.items.map(item => {
+      const fields = displayItem(item);
+      const archived = item.isDirectoryGroup
+        ? archiveFolders.test(fields.displayPath + '/') && item.unarchivedWarning === false
+        : scanLedger.hasArchive(item.toolId, item.path);
+      return { ...fields, isDirectoryGroup: !!item.isDirectoryGroup, archived, output: classifyProjectOutput(item) };
+    });
+    return {
+      overview: overview(),
+      archivedCount: scanLedger.countArchives(),
+      projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir, isScanDir, isTemporary }) =>
+        ({ projectId, name, itemCount, sizeBytes, sessionCount, isScanDir, isTemporary,
+          archiveTargetDir: archiveTargetDir && portablePath(archiveTargetDir) })),
+      unclaimed: items.filter(item => item.projectId === 'unclaimed'),
+      items,
+      sessions: searchWorkspace({ ...snapshot, items: [] }, '').sessions,
+    };
+  }
+
+  let activeScan: Promise<ReturnType<typeof scanView>> | undefined;
+  let activeArchive: Promise<boolean> | undefined;
+
+  async function refreshView() {
     busy = true;
     snapshot = undefined;
     try {
       snapshot = await scan();
-      const scanLedger = getLedger();
-      const items = snapshot.items.map(item => {
-        const fields = displayItem(item);
-        const archived = item.isDirectoryGroup
-          ? archiveFolders.test(fields.displayPath + '/') && item.unarchivedWarning === false
-          : scanLedger.hasArchive(item.toolId, item.path);
-        return { ...fields, isDirectoryGroup: !!item.isDirectoryGroup, archived, output: classifyProjectOutput(item) };
-      });
-      return {
-        overview: overview(),
-        archivedCount: scanLedger.countArchives(),
-        projects: snapshot.projects.map(({ projectId, name, itemCount, sizeBytes, sessionCount, archiveTargetDir, isScanDir, isTemporary }) =>
-          ({ projectId, name, itemCount, sizeBytes, sessionCount, isScanDir, isTemporary,
-            archiveTargetDir: archiveTargetDir && portablePath(archiveTargetDir) })),
-        unclaimed: items.filter(item => item.projectId === 'unclaimed'),
-        items,
-        sessions: searchWorkspace({ ...snapshot, items: [] }, '').sessions,
-      };
+      return scanView();
     } finally {
       busy = false;
+      activeScan = undefined;
     }
+  }
+
+  app.post<{ Querystring: { reuse?: string } }>('/api/scan', async (req, reply) => {
+    if (req.body != null && !validBody(req.body, [])) return reply.code(400).send({ error: '无需扫描参数' });
+    // A refresh or second tab must not invalidate IDs during a copy or repeat its cleanup.
+    const refreshed = activeArchive ? await activeArchive : false;
+    if (activeScan) return activeScan;
+    if (busy) return reply.code(409).send({ error: '操作进行中' });
+    if ((refreshed || req.query.reuse === '1') && snapshot) return scanView();
+    activeScan = refreshView();
+    return activeScan;
   });
 
   app.get<{ Querystring: { q?: string } }>('/api/search', async (req, reply) => {
@@ -337,18 +357,27 @@ export function createServer(options: ServerOptions = {}) {
     return { ok: true };
   });
 
-  function safeTarget(value: unknown, scanDir = false) {
+  function projectFolder(target: string) {
+    return snapshot?.allowedRoots.find(root => contains(root, target) && path.relative(root, target));
+  }
+
+  function safeTarget(value: unknown, scanDir = false, id?: string) {
     if (typeof value !== 'string' || !value.trim() || !snapshot) return;
     try {
-      const target = assertSafeArchiveTargetDir(value.trim(), options.allowedArchiveRoots);
-      for (const root of scanDir ? snapshot.scanRoots : snapshot.allowedRoots) {
-        const rel = path.relative(root, target);
-        if (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)) return;
-        if (scanDir) {
-          const reverse = path.relative(target, root);
-          if (reverse !== '..' && !reverse.startsWith('..' + path.sep) && !path.isAbsolute(reverse)) return;
-        }
+      const raw = value.trim();
+      const localDrive = process.platform === 'win32' && /^[a-z]:[\\/]/i.test(raw) &&
+        path.parse(raw).root.toLowerCase() !== path.parse(os.homedir()).root.toLowerCase();
+      const extra = localDrive ? [raw] : undefined;
+      const target = assertSafeArchiveTargetDir(raw, options.allowedArchiveRoots ?? extra);
+      if (/(?:^|[\\/])(?:\.git|\.ssh|\.aws|\.gnupg|node_modules|\$Recycle\.Bin|System Volume Information)(?:[\\/]|$)/i.test(target)) return;
+      const projectRoot = projectFolder(target);
+      if (id && projectKey(target) === id) return;
+      for (const root of snapshot.scanRoots) {
+        if (contains(target, root)) return;
+        if (contains(root, target) && (!projectRoot || scanDir || Object.values(snapshot.toolRoots).includes(root))) return;
       }
+      if (!scanDir && snapshot.allowedRoots.some(root => contains(root, target) &&
+          (!projectRoot || !path.relative(root, target)))) return;
       return target;
     } catch {
       return;
@@ -421,8 +450,12 @@ export function createServer(options: ServerOptions = {}) {
         (body.name !== undefined && (typeof body.name !== 'string' || !body.name.trim()))) {
       return reply.code(400).send({ error: '项目参数无效' });
     }
-    const archiveTargetDir = safeTarget(body.archiveTargetDir);
+    const archiveTargetDir = safeTarget(body.archiveTargetDir, false, project.projectId);
     if (!archiveTargetDir) return reply.code(400).send({ error: '请选择允许范围内、工具目录外的普通目录' });
+    if (archiveTargetDir !== project.archiveTargetDir && snapshot.items.some(item =>
+      contains(archiveTargetDir, item.path) && !ledger!.hasArchive(item.toolId, item.path))) {
+      return reply.code(400).send({ error: '目标文件夹包含已扫描的原始资料，请另选一个专用子目录' });
+    }
     const name = body.name?.trim() ?? project.name;
     const { projectId } = project;
     const workspacePath = ledger.getProject(projectId)?.workspacePath;
@@ -432,10 +465,34 @@ export function createServer(options: ServerOptions = {}) {
     return { projectId, name, archiveTargetDir: portablePath(archiveTargetDir) };
   });
 
+  function isMaterial(item: ScanItem, projectId: string) {
+    return item.projectIds?.includes(projectId) && item.riskTier !== 'safe' &&
+      classifyProjectOutput(item).kind !== 'excluded' &&
+      !snapshot?.projects.some(p => p.archiveTargetDir && contains(p.archiveTargetDir, item.path));
+  }
+
+  app.get<{ Params: { projectId: string } }>('/api/projects/:projectId/materials', async (req, reply) => {
+    if (!snapshot || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const { projectId } = req.params;
+    if (!findProject(projectId)) return reply.code(404).send({ error: '未找到项目' });
+    const seen = new Set<string>();
+    const items = snapshot.items.filter(item => {
+      if (!isMaterial(item, projectId)) return false;
+      const key = process.platform === 'win32' ? item.path.toLowerCase() : item.path;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).map(item => ({ ...displayItem(item), archived: getLedger().hasArchive(item.toolId, item.path),
+      output: classifyProjectOutput(item) }));
+    return { items, truncated: snapshot.partialProjects.has(projectId) };
+  });
+
   app.post('/api/archive', async (req, reply) => {
     if (!snapshot || !ledger || busy) return reply.code(409).send({ error: '请先完成扫描' });
     const body = req.body;
-    if (!validBody(body, ['itemIds', 'projectId', 'targetDir', 'onConflict', 'writeRedirectStub', 'trashSourceAfterVerify']) ||
+    if (!validBody(body, ['itemIds', 'projectId', 'targetDir', 'onConflict', 'writeRedirectStub', 'trashSourceAfterVerify', 'projectMaterials']) ||
+        (body.projectMaterials !== undefined && typeof body.projectMaterials !== 'boolean') ||
+        (body.projectMaterials && (body.trashSourceAfterVerify || body.writeRedirectStub)) ||
         (body.trashSourceAfterVerify !== undefined && typeof body.trashSourceAfterVerify !== 'boolean') ||
         typeof body.projectId !== 'string' || !Array.isArray(body.itemIds) || !body.itemIds.length ||
         (body.onConflict !== undefined && body.onConflict !== 'version' && body.onConflict !== 'skip') ||
@@ -445,31 +502,43 @@ export function createServer(options: ServerOptions = {}) {
     const project = findProject(body.projectId);
     if (!project || !body.itemIds.every(id => {
       const item = typeof id === 'string' && snapshot?.registry.getById(id);
-      return item && (item.projectIds ?? [item.projectId ?? 'unclaimed'])
+      return item && (!body.projectMaterials || isMaterial(item, project.projectId)) && (item.projectIds ?? [item.projectId ?? 'unclaimed'])
         .some(projectId => projectId === project.projectId || projectId === 'unclaimed');
     })) return reply.code(400).send({ error: '请使用当前项目的扫描条目' });
-    const targetDir = safeTarget(body.targetDir === undefined ? project.archiveTargetDir : body.targetDir);
+    const targetDir = safeTarget(body.targetDir === undefined ? project.archiveTargetDir : body.targetDir, false, project.projectId);
     if (!targetDir) return reply.code(400).send({ error: '请先设置有效归档目录' });
+    const projectRoot = projectFolder(targetDir);
+    if (body.itemIds.some(id => {
+      const item = snapshot!.registry.getById(String(id))!;
+      return contains(targetDir, item.path) || (item.isDirectoryGroup && contains(item.path, targetDir));
+    })) return reply.code(400).send({ error: '归档目录与所选文件重叠，请重新扫描或选择空的子目录' });
     busy = true;
     pending = undefined;
+    let finishArchive!: (refreshed: boolean) => void;
+    activeArchive = new Promise(resolve => { finishArchive = resolve; });
+    let refreshed = false;
     try {
       const result = await archiveItems({
         projectId: project.projectId, itemIds: body.itemIds, targetDir,
-        onConflict: body.onConflict ?? 'version', writeRedirectStub: body.writeRedirectStub ?? true,
+        onConflict: body.onConflict ?? 'version', writeRedirectStub: body.projectMaterials ? false : body.writeRedirectStub ?? true,
         trashSourceAfterVerify: body.trashSourceAfterVerify === true,
       }, snapshot.registry, ledger, {
-        allowedArchiveRoots: options.allowedArchiveRoots, allowedRoots: snapshot.allowedRoots, trashFn: options.trashFn,
+        projectRoot, allowedArchiveRoots: options.allowedArchiveRoots ?? [targetDir],
+        allowedRoots: snapshot.allowedRoots, trashFn: options.trashFn,
       });
       const { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
         trashedSourceCount, trashFailedCount, manifestPath, handoffNoticeText } = result;
       if (trashedSourceCount) {
         trashedBytes += result.trashedBytes;
         snapshot = await scan().catch(() => undefined);
+        refreshed = !!snapshot;
       }
-      return { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
+      return { refreshed, archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
         trashedSourceCount, trashFailedCount,
         manifestPath: result.entries.length ? portablePath(manifestPath) : undefined, handoffNoticeText };
     } finally {
+      activeArchive = undefined;
+      finishArchive(refreshed);
       busy = false;
     }
   });
@@ -509,6 +578,23 @@ export function createServer(options: ServerOptions = {}) {
   });
 
   const currentModel = registerAiSettings(app, options.homeDir);
+  app.post('/api/ai/materials', async (req, reply) => {
+    const body = req.body;
+    if (!validBody(body, ['projectId', 'ids', 'revision']) || !stringList(body.ids) ||
+        !body.ids.length || body.ids.length > 20 || typeof body.projectId !== 'string' ||
+        typeof body.revision !== 'string') return reply.code(400).send({ error: '资料分析参数无效' });
+    const model = await currentModel('archive', body.revision);
+    if (!model) return reply.code(409).send({ error: '模型未配置或设置已更改，请重新确认' });
+    if (!snapshot || busy) return reply.code(409).send({ error: '请先完成扫描' });
+    const items: ScanItem[] = [];
+    for (const id of new Set(body.ids)) {
+      const item = snapshot.registry.getById(id);
+      if (!item || !isMaterial(item, body.projectId)) return reply.code(400).send({ error: '请选择本项目有效资料' });
+      items.push(item);
+    }
+    return { results: await analyzeMaterials(items, snapshot.allowedRoots, model) };
+  });
+
   app.post('/api/ai/suggest', async (req, reply) => {
     const body = req.body;
     if (!validBody(body, ['task', 'ids', 'projectId', 'revision']) || !stringList(body.ids) ||

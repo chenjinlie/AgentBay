@@ -18,7 +18,7 @@ AgentBay gives you one loopback-only Web dashboard and a stdio MCP interface. It
 
 Generate a Markdown handoff with decisions, next steps, and archive paths. Preview batch titles locally with `{MMDD}|{type}|{topic}`. Offline suggestions use conversation metadata, user messages or document headings. The preview indicates which tools will receive native titles and which conversations will use local aliases.
 
-Add local project folders in the project view. Each scan visits up to six levels and 5,000 files per folder, skipping hidden files and common dependency and build directories. The initial view shows documents. Switch to all types for mixed selections. The archive dialog defaults to recycling verified originals. The API keeps originals unless you set `trashSourceAfterVerify: true`. Only newly copied, individually verified, unlocked files qualify. Groups, duplicates, conflicts and failed copies keep their originals.
+Add local project folders in the project view. Each scan visits up to 5,000 files per folder, skipping hidden files and common dependency and build directories. The initial view shows documents. Switch to all types for mixed selections. The archive dialog keeps originals by default. Project-wide archiving always copies without stubs and can optionally produce a downloadable AI assessment. The API keeps originals unless you set `trashSourceAfterVerify: true`. Only newly copied, individually verified, unlocked files qualify. Groups, duplicates, conflicts and failed copies keep their originals.
 
 ### 3-tool capability matrix
 
@@ -134,7 +134,11 @@ AgentBay 提供一个仅本机可访问的 Web 整理台和 stdio MCP 接口：�
 
 ### 普通归档与扫描目录
 
-在「按项目看」添加本地目录。每个目录最多扫描 6 层、5,000 个文件，跳过隐藏项及常见依赖、构建目录。默认只展示文档，可切换到「全部类型」混选。归档弹窗默认勾选校验后回收原件，API 仅在显式传入 `trashSourceAfterVerify: true` 时启用。只有本次新复制、逐份校验通过且未锁定的单文件才会回收。目录组、去重、冲突跳过和复制失败的原件均保留。
+在「按项目看」选择项目，点击「归档全部项目资料」。默认跨页选中已关联的可归档资料，包括原始输入、AI 产出、代码和图片。只复制、校验并保留原件，同名不同内容保留版本。可以指定项目内独立子目录或其他数据盘上的普通文件夹，扫描时排除归档目录。工具记录、受保护文件和锁定项不进入全量归档。
+
+可选「AI 分析所选资料」使用系统设置中的归档模型，确认后按每批最多 20 份发送文件名、来源线索、大小、修改时间和部分文本（TXT、MD、Markdown、CSV 最多 750 字）。Office、PDF 等仅使用元数据。来源、时效与用途仅供参考，分析不改变勾选。归档前可下载 Markdown 留存，关闭弹窗不会自动保存分析结果。
+
+在「按项目看」添加本地目录。每个目录递归扫描最多 5,000 个文件，跳过隐藏项及常见依赖、构建目录。默认只展示文档，可切换到「全部类型」混选。归档弹窗默认保留原件，API 仅在显式传入 `trashSourceAfterVerify: true` 时启用。只有本次新复制、逐份校验通过且未锁定的单文件才会回收。目录组、去重、冲突跳过和复制失败的原件均保留。
 
 ### 三工具能力矩阵
 

@@ -3,7 +3,7 @@ import { createReadStream, renameSync, unlinkSync, writeFileSync } from 'node:fs
 import { lstat, mkdir, open, readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import type { ScanRegistry } from './adapters.js';
+import { contains, type ScanRegistry } from './adapters.js';
 import { createDryRunPlan, executeTrashClean } from './cleaner.js';
 import type { AgentBayLedger } from './ledger.js';
 import { assertSafeArchiveTargetDir, manifestPathFor, portablePath, readArchiveManifest } from './manifest.js';
@@ -14,6 +14,7 @@ export { assertSafeArchiveTargetDir, portablePath };
 
 interface ArchiveOptions {
   allowedRoots: string[];
+  projectRoot?: string;
   allowedArchiveRoots?: string[];
   trashFn?: (paths: string[]) => Promise<void>;
 }
@@ -131,6 +132,8 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
   }
   const dir = assertSafeArchiveTargetDir(request.targetDir, options.allowedArchiveRoots);
   for (const root of options.allowedRoots) {
+    if (options.projectRoot && contains(options.projectRoot, dir) && path.relative(options.projectRoot, dir) &&
+        contains(root, dir) && path.relative(root, dir)) continue;
     const rel = path.relative(root, dir);
     if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)) {
       throw new Error('Archive target inside source roots');
@@ -144,6 +147,9 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
   const items = [...new Set(request.itemIds)].map(id => {
     const item = registry.getById(id);
     if (!item) throw new Error('Unknown scan item');
+    if (contains(dir, item.path) || (item.isDirectoryGroup && contains(item.path, dir))) {
+      throw new Error('Archive destination overlaps selection');
+    }
     const ids = item.projectIds ?? (item.projectId ? [item.projectId] : []);
     if (ids.length && !ids.includes('unclaimed') && !ids.includes(projectId)) throw new Error('Project mismatch');
     return item;

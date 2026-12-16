@@ -529,7 +529,7 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
   return result;
 }
 
-function projectKey(workspace: string): string {
+export function projectKey(workspace: string): string {
   const normalized = workspace.replaceAll('\\', '/').replace(/\/+$/, '');
   return createHash('sha256').update(process.platform === 'win32' ? normalized.toLowerCase() : normalized)
     .digest('hex').slice(0, 16);
@@ -835,14 +835,17 @@ const adapters = { antigravity: AntigravityAdapter, codex: CodexAdapter, workbud
 
 const ignoredWorkspaceDirs = /^(node_modules|dist|build|__pycache__|target|vendor)$/i;
 
-async function* workspaceFiles(root: string, dir = root, depth = 0): AsyncGenerator<Entry> {
+async function* workspaceFiles(root: string, excluded: string[], partial: () => void, dir = root): AsyncGenerator<Entry> {
   try { await rejectSymlinkOrJunction(dir); } catch { return; }
-  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => { partial(); return []; });
+  if (entries.some(e => e.name === '.agentbay') && await lstat(path.join(dir, '.agentbay', 'manifest.json')).catch(() => undefined)) return;
   for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
     const file = assertPathWithinAllowedRoots(path.join(dir, entry.name), [root]);
     if (entry.isDirectory()) {
-      if (depth < 6 && !ignoredWorkspaceDirs.test(entry.name)) yield* workspaceFiles(root, file, depth + 1);
+      if (!ignoredWorkspaceDirs.test(entry.name) && !excluded.some(target => contains(target, file))) {
+        yield* workspaceFiles(root, excluded, partial, file);
+      }
     } else if (entry.isFile()) {
       const stat = await lstat(file).catch(() => undefined);
       if (stat?.isFile() && !await isRedirectStub(file)) {
@@ -852,7 +855,7 @@ async function* workspaceFiles(root: string, dir = root, depth = 0): AsyncGenera
   }
 }
 
-function contains(parent: string, child: string) {
+export function contains(parent: string, child: string) {
   const rel = path.relative(parent, child);
   return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
 }
@@ -888,11 +891,14 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
         ...(isTemporary ? { isTemporary: true } : {}) });
     }
   }
+  const excluded = (options.ledger?.listProjects() ?? []).flatMap(row => row.archiveTargetDir ? [row.archiveTargetDir] : []);
+  const partialProjects = new Set<string>();
   const workbuddySessions = new Map(sessions.filter(s => s.toolId === 'workbuddy').map(s => [s.sessionId, s]));
   for (const { dirPath, name } of options.ledger?.listScanDirs() ?? []) {
     let root: string;
     try {
-      root = assertSafeArchiveTargetDir(dirPath, options.allowedArchiveRoots);
+      root = assertSafeArchiveTargetDir(dirPath, options.allowedArchiveRoots ?? [dirPath]);
+      if (excluded.some(target => contains(target, root))) continue;
       await rejectSymlinkOrJunction(root);
       if ([...scanRoots].some(other => contains(root, other) || contains(other, root))) continue;
     } catch { continue; } // A registered folder may have been removed or replaced by a link.
@@ -900,7 +906,8 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     const projectId = projectKey(root);
     projects.set(projectId, { projectId, name, isScanDir: true, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
     let count = 0;
-    for await (const { file, size, mtime } of workspaceFiles(root)) {
+    for await (const { file, size, mtime } of workspaceFiles(root, excluded, () => partialProjects.add(projectId))) {
+      if (++count > 5000) { partialProjects.add(projectId); break; }
       const existing = indexed.get(pathKey(file));
       if (existing) {
         existing.projectIds = includeProject(existing.projectIds ?? [], projectId);
@@ -915,8 +922,11 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
           unarchivedWarning: !options.ledger?.hasArchive('workspace', file),
         });
       }
-      if (++count >= 5000) break;
+
     }
+  }
+  for (const item of registry.listAll()) {
+    if (item.isWorkspaceFile && excluded.some(target => contains(target, item.path))) registry.remove(item.itemId);
   }
   const items = registry.listAll();
   if (options.ledger) {
@@ -977,7 +987,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   }
   return {
     overview, projects: [...projects.values()], unclaimed: items.filter(i => i.projectId === 'unclaimed'),
-    sessions, items, registry, toolRoots, scanRoots: [...scanRoots],
+    sessions, items, registry, toolRoots, partialProjects, scanRoots: [...scanRoots],
     allowedRoots: [...new Set([...scanRoots, ...artifactRoots])],
   };
 }

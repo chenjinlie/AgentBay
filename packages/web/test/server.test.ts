@@ -477,9 +477,19 @@ test('authenticated directory registration, verified archive cleanup and removal
   const codex = path.join(homeDir, 'tools', 'codex');
   const file = path.join(dirPath, 'notes.md');
   const recycled = path.join(homeDir, 'recycled');
+  let beginTrash!: () => void;
+  let releaseTrash!: () => void;
+  const started = new Promise<void>(resolve => { beginTrash = resolve; });
+  const resume = new Promise<void>(resolve => { releaseTrash = resolve; });
+  let calls = 0;
   const { app } = createServer({
     homeDir, token, ledgerDbPath: path.join(homeDir, 'ledger.sqlite'), allowedArchiveRoots: [homeDir],
-    rootOverrides: { codex }, trashFn: async ([source]) => { await rename(source, recycled); },
+    rootOverrides: { codex }, trashFn: async ([source]) => {
+      calls++;
+      beginTrash();
+      await resume;
+      await rename(source, recycled);
+    },
   });
   t.after(async () => {
     await app.close();
@@ -516,7 +526,20 @@ test('authenticated directory registration, verified archive cleanup and removal
   const item = scan.items.find((i: { toolId: string }) => i.toolId === 'workspace');
   const archive = { projectId: item.projectId, itemIds: [item.itemId], targetDir };
   await api('/api/archive', { ...archive, trashSourceAfterVerify: 'true' }, 400);
-  const saved = await api('/api/archive', { ...archive, trashSourceAfterVerify: true });
+  const saving = api('/api/archive', { ...archive, trashSourceAfterVerify: true });
+  await started;
+  const reload = api('/api/scan', {});
+  await api('/api/archive', archive, 409);
+  releaseTrash();
+  const saved = await saving;
+  assert.equal(saved.refreshed, true);
+  const reloaded = await reload;
+  assert.equal(reloaded.items.some((i: {displayPath:string}) => i.displayPath === 'notes.md'), false);
+  assert.deepEqual((await api('/api/scan?reuse=1', {})).items, reloaded.items);
+  assert.equal(calls, 1);
+  const [left, right] = await Promise.all([api('/api/scan', {}), api('/api/scan', {})]);
+  assert.ok(left.items.length);
+  assert.deepEqual(left.items, right.items);
   assert.equal(saved.trashedSourceCount, 1);
   assert.equal(await readFile(recycled, 'utf8'), 'report');
   assert.equal(await readFile(path.join(targetDir, 'notes.md'), 'utf8'), 'report');
@@ -609,4 +632,44 @@ test('AI suggestions use scanned answers and documents only and never apply chan
   assert.equal(sent.length, 2);
   assert.doesNotMatch(sent.join(''), /private question|private code/);
   assert.deepEqual((await app.inject({ url: '/api/ledger', headers })).json().entries, []);
+});
+
+test('project materials include inputs, deep files and code, protect originals and skip nested archives on rescan', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-materials-'));
+  const dirPath = path.join(homeDir, 'project');
+  const deep = path.join(dirPath, 'one/two/three/four/five/six/seven');
+  const targetDir = path.join(dirPath, '11_归档');
+  await mkdir(deep, { recursive: true });
+  await mkdir(targetDir);
+  await writeFile(path.join(deep, 'input.docx'), 'original');
+  await writeFile(path.join(dirPath, 'source.ts'), 'code');
+  await writeFile(path.join(dirPath, 'input.docx'), 'new');
+  await writeFile(path.join(dirPath, '.env'), 'private');
+  await writeFile(path.join(dirPath, 'passwords.txt'), 'private');
+  const { app } = createServer({ homeDir, token, ledgerDbPath: path.join(homeDir, 'ledger.sqlite'),
+    allowedArchiveRoots: [homeDir], trashFn: async () => { throw new Error('unexpected trash'); } });
+  t.after(async () => { await app.close(); await rm(homeDir, { recursive: true, force: true }); });
+  const api = async (url: string, payload?: Record<string, unknown>, status = 200) => {
+    const r = await app.inject({ url, headers, method: payload ? 'POST' : 'GET', payload });
+    assert.equal(r.statusCode, status, r.body);
+    return r.json();
+  };
+  await api('/api/scan-dirs', { dirPath });
+  const { projectId } = (await api('/api/scan', {})).projects.find((p: {isScanDir: boolean}) => p.isScanDir);
+  const route = '/api/projects/' + projectId;
+  const { items } = await api(route + '/materials');
+  assert.equal(items.length, 3);
+  await api(route + '/target', { archiveTargetDir: dirPath }, 400);
+  await api(route + '/target', { archiveTargetDir: targetDir });
+  const body = { projectId, projectMaterials: true, itemIds: items.map((i: {itemId: string}) => i.itemId) };
+  await api('/api/archive', { ...body, trashSourceAfterVerify: true }, 400);
+  const saved = await api('/api/archive', body);
+  assert.equal(saved.archivedCount, 3);
+  assert.equal(saved.versionedCount, 1);
+  assert.equal((await api('/api/archive', body)).skippedDedupeCount, 3);
+  assert.equal(await readFile(path.join(deep, 'input.docx'), 'utf8'), 'original');
+  await assert.rejects(readFile(path.join(deep, 'input.docx.archived.md')));
+  const next = await api('/api/scan', {});
+  assert.ok(!next.items.some((i: {displayPath: string}) => i.displayPath.includes('11_归档')));
+  assert.equal((await api(route + '/materials')).items.length, 3);
 });

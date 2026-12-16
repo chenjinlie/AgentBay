@@ -299,7 +299,7 @@ test('offline topics prefer real user input, obey read limits and leave sessions
   });
 });
 
-test('local scans ignore tool roots, linked directories, dotfiles, generated trees and excessive depth', async t => {
+test('local scans include deep documents but ignore tool roots, linked directories, dotfiles and generated trees', async t => {
   const { scan, add, ledger, homeDir, rootOverrides } = await fixture(t);
   const dir = path.join(homeDir, 'local');
   const doc = await add('local/docs/notes.md', 'notes');
@@ -307,7 +307,7 @@ test('local scans ignore tool roots, linked directories, dotfiles, generated tre
     await add('local/' + ignored + '/skip.txt');
   }
   await add('local/.env');
-  await add('local/a/b/c/d/e/f/g/deep.md');
+  const deep = await add('local/a/b/c/d/e/f/g/deep.md');
   await add('outside/private.md');
   await symlink(path.join(homeDir, 'outside'), path.join(dir, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
   ledger.addScanDir(dir, 'Local');
@@ -319,7 +319,7 @@ test('local scans ignore tool roots, linked directories, dotfiles, generated tre
   assert.equal(projects[0].isScanDir, true);
   assert.equal(projects[0].name, 'Local');
   assert.ok(allowedRoots.includes(dir));
-  assert.deepEqual(items.map(i => i.path), [doc]);
+  assert.deepEqual(items.map(i => i.path).sort(), [doc, deep].sort());
   assert.deepEqual(items[0].projectIds, [projects[0].projectId]);
   assert.equal(items[0].category, 'project_docs');
   assert.equal(items[0].toolId, 'workspace');
