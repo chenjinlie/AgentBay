@@ -22,8 +22,9 @@ npm run dev:web
 
 1. 在本机浏览器打开终端打印的登录链接。链接含临时令牌，请勿分享。
 2. 确认要扫描的工具，排除不希望读取的路径。首次使用可以只选一个工具。
-3. 找到一个项目，打开文件核对来源。列表默认显示文档，查找图片或代码时切换到全部类型。
-4. 选择归档目录，预览目标路径和同名文件的处理方式，确认后再复制。可以先试一份文件。
+3. 在「工作台」点击项目名，或进入「项目管理」添加本地目录。列表默认显示文档，查找图片或代码时切换到全部类型。
+4. 点击「归档项目资料」，选择「明确产出」「全部项目资料」或「自定义选择」。前两项默认只勾选新增或更新的文档。核对目标路径和同名文件处理方式，确认后再复制。
+5. 在「任务与记录」查看结果。想换个助手继续工作时，进入「对话管理」，找到对应的对话，点击「生成续聊包」。
 
 ### 可以做什么
 
@@ -67,7 +68,7 @@ npm run build
 npm run dev:web
 ```
 
-Open the local sign-in link printed in the terminal. Keep its temporary token private. Choose which tools to scan and exclude private paths. Open a project, check a file’s source, choose an archive folder and preview the destination before confirming a copy.
+Open the local sign-in link printed in the terminal. Keep its temporary token private. Choose which tools to scan and exclude private paths. Open a project from the dashboard or add a local folder in project management. Choose assistant outputs, project materials or a custom selection. The first two presets select new or updated documents by default. Preview the destination before confirming a copy, then check the task history. To continue elsewhere, select a conversation and generate a handoff.
 
 ### What you can do
 

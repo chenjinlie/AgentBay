@@ -25,6 +25,19 @@ const logic = (() => {
   return context.AgentBayLogic;
 })();
 
+test('任务筛选不遗漏暂停任务和待核对结果，撤销按实际资格展示', () => {
+  const jobs = [
+    {status:'paused'}, {status:'completed',unconfirmed:1}, {status:'partial',canUndo:true},
+    {status:'running',canUndo:true}, {status:'undone'}, {status:'cancelled'},
+  ];
+  const visible = (filter: string) => jobs.filter(job => logic.matchesJob(job, filter)).map(job => job.status);
+  assert.deepEqual(visible('active'), ['paused','running']);
+  assert.deepEqual(visible('error'), ['completed','partial']);
+  assert.deepEqual(visible('completed'), ['completed','undone']);
+  assert.deepEqual(visible('undo'), ['partial']);
+  assert.equal(visible('all').length, jobs.length);
+});
+
 async function tempHome(label: string) {
   return mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-ac-' + label + '-'));
 }
@@ -79,6 +92,10 @@ test('AC05: an incremental organize pass keeps 70 legacy plus 50 new after resta
   await server.api('scan-dirs', { dirPath: dir, name: 'Ac05Project' });
   let scan = await server.api('scan', {});
   const projectId = scan.projects.find((p: any) => p.name === 'Ac05Project').projectId;
+  await server.api('projects/' + projectId + '/library', { archiveTargetDir: path.join(homeDir,'offline') }, 409);
+  const preview = await server.api('projects/' + projectId + '/library', { archiveTargetDir: target });
+  assert.ok(preview.archiveTargetDir.includes('Ac05Project'));
+  assert.deepEqual(await readdir(target), []);
   await server.api('projects/' + projectId + '/target', { archiveTargetDir: target });
   scan = await server.api('scan', {});
   const projectTarget = scan.projects.find((p: any) => p.projectId === projectId).archiveTargetDir;

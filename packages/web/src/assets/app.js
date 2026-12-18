@@ -4,7 +4,7 @@ const $ = id => document.getElementById(id);
 const aiTools = { antigravity: 'Antigravity', codex: 'Codex', workbuddy: 'WorkBuddy' };
 const tools = { ...aiTools, workspace: '本地项目' };
 const search = $('search'), drawer = $('drawer'), modal = $('modal'), viewer = $('viewer');
-const modes = { projects: '按项目看', sessions: '按对话看', clean: '存储管理' };
+const modes = { home: '工作台', projects: '项目管理', sessions: '对话管理', clean: '存储管理' };
 const sessionKey = s => s.toolId + ':' + s.sessionId;
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const sessionName = s => [s.canonicalTitle, s.nativeTitle].map(name => name?.trim())
@@ -33,7 +33,7 @@ const canReview = i => !i.locked && !i.isDirectoryGroup && i.riskTier !== 'prote
   !i.staleArchive && !i.copyUnavailable && ((safe(i) && !i.isWorkspaceFile) || i.archived);
 const available = i => !i.locked && (mode !== 'clean' || canReview(i));
 const selected = new Set(), drafts = new Map();
-let data, projects, sessions, docs, garbage, scope = '', mode = 'projects';
+let data, projects, sessions, docs, garbage, scope = '', mode = 'home';
 let showTemporary = localStorage.getItem('showTemporaryProjects') === 'true';
 let onlyWithDocs = false, page = 0, busy = false;
 let fileDay = '', visibleFiles = new Set();
@@ -114,7 +114,7 @@ async function request(path, body, method = 'POST') {
   });
   const result = await response.json();
   if (!response.ok) {
-    if (response.status === 404 && path === 'archive-jobs') throw new Error('请在 AgentBay 托盘菜单中重启服务，加载任务中心。');
+    if (response.status === 404 && path === 'archive-jobs') throw new Error('请在 AgentBay 托盘菜单中重启服务，加载任务与记录。');
     const error = new Error(response.status === 401 ? '请重新从终端登录。' : result.error || '请求失败，请重试');
     error.status = response.status;
     throw error;
@@ -232,16 +232,10 @@ async function scan(reuse = false) {
 $('scan').onclick = () => run(scan, '正在扫描本机文档…');
 $('menu').onclick = () => $('sidebar').classList.toggle('expanded');
 $('hideMenu').onclick = () => $('sidebar').classList.remove('expanded');
-$('history').onclick = () => { if (data) navigate('history'); };
-$('history').prepend(icon('clock'));
-$('systemSettings').onclick = () => run(async () => {
-  const settings = await request('ai/settings');
-  $('sidebar').classList.remove('expanded');
-  modelSettings(settings);
-}, '正在读取模型配置…');
+$('systemSettings').onclick = () => openSettings();
 
 function resetFilters() {
-  fileDay = '';
+  sessionPanelDay = fileDay = '';
   docType = 'doc';
   tool = statusFilter = search.value = '';
   order = 'size';
@@ -250,6 +244,7 @@ function resetFilters() {
 }
 function navigate(next, id = '') {
   if (next !== mode) resetFilters();
+  if (next === 'sessions') { sessionPanel = 'chats'; sessionPanelDay = ''; }
   mode = next;
   scope = id;
   search.value = '';
@@ -266,14 +261,13 @@ function navigation() {
   const temporaryCount = allProjects.filter(p => p.isTemporary).length;
   const visibleProjects = allProjects.filter(p => showTemporary || !p.isTemporary);
   const unclaimed = projects.get('unclaimed');
-  const counts = { projects: visibleProjects.length, sessions: allSessions.length,
-    clean: bytes(size(garbage)) };
+  const counts = { home: AgentBayLogic.waitingOrganizeItems(data.items).length,
+    projects: visibleProjects.length, sessions: allSessions.length, clean: bytes(size(garbage)) };
   $('modes').replaceChildren(...Object.entries(modes).map(([id, name]) => {
     const b = button(icon(id), () => navigate(id), mode === id ? 'active' : '');
     b.append(span(name, 'grow'), span(counts[id], 'count'));
     return b;
   }));
-  $('history').classList.toggle('active', mode === 'history');
   const filters = $('filters'), list = $('scopes');
   filters.replaceChildren();
   const fragment = document.createDocumentFragment();
@@ -281,7 +275,7 @@ function navigation() {
     const b = button(null, () => navigate(mode, id), scope === id ? 'chosen' : '');
     b.title = name + ' · ' + count(items) + ' 个文件 · ' + bytes(size(items));
     b.append(toolId ? span('', 'dot ' + toolId) : icon(id ? 'folder' : 'grid'),
-      span(name, 'grow clip'), span(count(items), 'count'));
+      span(name, 'grow clip'), span(count(items) + (mode === 'sessions' ? ' 份文件' : ''), 'count'));
     if (mode === 'projects') {
       const project = projects.get(id);
       if (project?.isScanDir) b.classList.add('local-project');
@@ -332,43 +326,30 @@ function render() {
   const scopedSession = mode === 'sessions' && scope ? sessions.get(scope) : null;
   const session = scopedSession && isMainSession(scopedSession) ? scopedSession : null;
   const items = project?.docs || session?.docs || (mode === 'sessions' ? sessionDocs() : docs);
-  $('title').textContent = project?.name || (session ? titleOf(session) : {
-    projects: '全部项目', sessions: '全部对话', clean: '存储管理', history: '会话治理与历史记录'
-  }[mode]);
+  $('title').textContent = project?.name || (session ? titleOf(session) : modes[mode]);
   $('title').title = $('title').textContent;
-  $('summary').textContent = mode === 'clean' ? '只清理你确认的内容' : mode === 'history'
-    ? [...sessions.values()].filter(isMainSession).length + ' 个对话 · 查看近期操作与归档' :
+  $('summary').textContent = mode === 'clean' ? '只清理你确认的内容' : mode === 'home'
+    ? '已扫描 ' + count(data.items) + ' 个文件（' + bytes(size(data.items)) + '）' :
     '共 ' + count(items) + ' 个文件（' + bytes(size(items)) + '）· ' + count(items.filter(pending)) + ' 个未归档';
-  search.closest('label').hidden = mode === 'clean';
+  search.placeholder='搜索文件、项目或对话…';
+  search.closest('label').hidden = mode === 'clean' || mode === 'home';
   $('actions').replaceChildren();
   if (mode === 'projects') {
     const label = project ? (project.isScanDir ? '本地项目' : '关联项目') + ' · ' +
       (project.sessionCount || 0) + ' 个对话' : '项目与文档';
     $('actions').append(box('line', el('h3', 'grow', label),
-      ...(project && project.projectId !== 'unclaimed' ? ['归档项目资料', '汇总项目产出'].map((label, index) =>
-        button(label, () => run(async () => {
-          const materials = await request('projects/' + encodeURIComponent(project.projectId) + '/materials');
-          collectOutputs(project, materials, index === 1);
-        }, '正在读取项目资料…'), index ? '' : 'primary')) : []),
-      addDirectoryButton()));
+      ...(project && project.projectId !== 'unclaimed' ? [button('归档项目资料', () => run(async () => {
+        const materials = await request('projects/' + encodeURIComponent(project.projectId) + '/materials');
+        collectOutputs(project, materials);
+      }, '正在读取项目资料…'), 'primary')] : [])));
   }
-  if (mode === 'projects' && !scope) {
-    const all=[...sessions.values()].filter(isMainSession);
-    const counts=AgentBayLogic.organizeCounts(data.items, projects);
-    $('actions').append(workbenchPanel(counts));
-    $('actions').append(box('line settings',
-      el('strong','grow','待整理 · '+counts.total+' 份文件 · '+all.filter(needsFormatting).length+' 条标题待核对'),
-      button('开始整理',()=>run(()=>organize(all,counts.waiting),'正在生成本地整理方案…'),'primary')));
+  if (project) {
+    const related = [...sessions.values()].filter(s => isMainSession(s) && s.projectIds.includes(project.projectId));
+    const controls = conversationActions(related, project);
+    if (project.archiveTargetDir && project.projectId !== 'unclaimed')
+      controls.append(button('核对归档版本', () => run(() => versionView(project), '正在核对原件和归档内容…')));
+    $('actions').append(settings(project), controls);
   }
-  if (mode === 'sessions' && !scope) {
-    const visibleSessions = [...sessions.values()].filter(s => isMainSession(s) && visibleSession(s));
-    const needsFormat = visibleSessions.filter(needsFormatting);
-    $('actions').append(renameActions(visibleSessions, needsFormat), conversationActions(visibleSessions));
-  }
-  if (project) $('actions').append(settings(project), conversationActions([...sessions.values()].filter(s => isMainSession(s) && s.projectIds.includes(project.projectId)), project));
-  if (project?.archiveTargetDir && project.projectId!=='unclaimed')
-    $('actions').append(button('核对归档版本',()=>run(()=>versionView(project),'正在核对原件和归档内容…')));
-  if (session) $('actions').append(sessionActions(session));
   renderContent(items);
   search.oninput = () => { page = 0; renderContent(items); };
 }
@@ -378,11 +359,23 @@ function renderContent(items) {
   $('batch').hidden = true;
   $('canvas').scrollTop = 0;
   $('content').replaceChildren();
-  if (mode === 'clean') return cleanup();
   const query = search.value.trim().toLowerCase();
+  if (mode === 'home') {
+    const counts = AgentBayLogic.organizeCounts(data.items, projects);
+    const storageCard = box('card workbench',
+      box('line', el('h3', 'grow', '存储提醒'), span(bytes(size(garbage)), 'badge')),
+      el('small', '', count(garbage) ? '可预览回收的缓存与日志 ' + count(garbage) +
+        ' 个文件 · 清空系统回收站后才会释放空间。' : '暂无可预览回收的缓存与日志。'),
+      box('line', button('查看空间占用', () => navigate('clean'), 'plain')));
+    const all = [...sessions.values()].filter(isMainSession);
+    $('content').append(box('line card settings',
+      el('strong', 'grow', '待整理 · ' + counts.total + ' 份文件 · ' + all.filter(needsFormatting).length + ' 条标题待核对'),
+      button('开始整理', () => run(() => organize(all, counts.waiting), '正在生成本地整理方案…'), 'primary')), workbenchPanel(counts), storageCard);
+    return;
+  }
+  if (mode === 'clean') return cleanup();
+  if (mode === 'sessions') return renderSessions(query, items);
   const matches = (...parts) => parts.join(' ').toLowerCase().includes(query);
-  if (mode === 'history') return historyView([...sessions.values()].filter(s =>
-    isMainSession(s) && matches(titleOf(s), s.toolId)));
   const results = query ? items.filter(i => {
     const s = sessions.get(sessionKey(i));
     return matches(i.displayPath, i.toolId, s && titleOf(s), ...i.projectIds.map(id => projects.get(id)?.name));
@@ -721,15 +714,14 @@ function showWorkbenchDetails(projectName, category, items) {
 
 function workbenchPanel(counts) {
   const card = box('card workbench');
-  const badgeClass = counts.complete ? 'green' : counts.noNew ? 'orange' : '';
-  card.append(box('line', el('h3', 'grow', '工作台 · 按项目查看'),
-    span(counts.message || ('待整理 ' + counts.total + ' 项'), 'badge ' + badgeClass)));
+
+  card.append(box('line', el('h3', 'grow', '按项目查看'),
+    span('上次整理 ' + (data.lastReview ? formatTime(data.lastReview) : '暂无'), 'badge')));
   const scanStatus = Object.keys(aiTools).map(id => tools[id] + '：' + toolState(id)).join('　');
-  card.append(box('line meta', span('扫描状态 · ' + scanStatus, 'grow clip'),
-    span('上次整理 ' + (data.lastReview ? formatTime(data.lastReview) : '暂无'))));
-  if (counts.complete) card.append(el('small', 'green', '已整理完毕：当前没有待整理的文件。'));
+  card.append(box('line meta', span('扫描状态 · ' + scanStatus, 'grow')));
+  if (counts.complete) card.append(el('small', 'green', '文件已整理完毕，标题和问答请另行核对。'));
   else if (counts.noNew) card.append(el('small', 'orange', '本次没有新增，仍有 ' + counts.total + ' 项未处理。'));
-  else card.append(el('small', '', '点击任一数字查看匹配明细。主按钮“开始整理”只为勾选的条目生成方案。'));
+  else card.append(el('small', '', '点击数字查看明细。变化、异常可能与新增或遗留重叠。'));
   const added = counts.addedItems || counts.waiting.filter(i => !i.seenBefore);
   const changed = counts.changedItems || counts.waiting.filter(i => i.staleArchive || i.copyUnavailable);
   const legacy = counts.legacyItems || counts.waiting.filter(i => i.seenBefore);
@@ -748,7 +740,7 @@ function workbenchPanel(counts) {
       projectId: project.projectId, name: project.name,
       total: 0, added: 0, changed: 0, legacy: 0, exceptions: 0,
       items: { all: [], added: [], changed: [], legacy: [], exceptions: [] },
-      complete: true, noNew: false, state: 'complete', message: '已整理完毕',
+      complete: true, noNew: false, state: 'complete', message: '文件已整理',
     };
   }
   const rows = Object.values(stats)
@@ -760,7 +752,7 @@ function workbenchPanel(counts) {
       const metric = (category, key, list) => button(category + ' ' + row[key],
         () => showWorkbenchDetails(projectName, category, list), 'plain');
       projectList.append(box('line workbench-row',
-        box('grow', el('strong', 'clip', projectName), el('small', '', row.message || ('待整理 ' + row.total + ' 项'))),
+        box('grow', button(projectName, () => navigate('projects',row.projectId), 'plain clip project-link'), el('small', '', row.complete ? '文件已整理' : row.message || ('待整理 ' + row.total + ' 项'))),
         metric('新增', 'added', row.items.added),
         metric('变化', 'changed', row.items.changed),
         metric('遗留', 'legacy', row.items.legacy),
@@ -936,25 +928,27 @@ async function saveTarget(project, value, confirmed=false) {
   const saved = await request('projects/' + encodeURIComponent(project.projectId) + '/target', { archiveTargetDir: value });
   project.archiveTargetDir = saved.archiveTargetDir;
   delete project.draft;
+  if (mode === 'projects' && scope === project.projectId && !modal.open) render();
 }
 function settings(p) {
   const path = field('例如 ~/Documents/AI 归档', p.draft ?? p.archiveTargetDir);
   path.className = 'grow';
+  if (!path.value && defaultArchiveRoot()) path.placeholder = '点击「从归档根目录生成」使用默认位置';
   path.oninput = () => { p.draft = path.value; };
   return box('line card settings', el('strong', '', '归档文件夹'), path,
     button('从归档根目录生成',()=>run(async()=>{
-      const preview=await request('projects/'+encodeURIComponent(p.projectId)+'/library',{archiveTargetDir:path.value.trim()});
+      const root = path.value.trim() || defaultArchiveRoot();
+      if (!root) throw Error('请填写归档根目录，或先在系统设置中保存默认根目录。');
+      const preview=await request('projects/'+encodeURIComponent(p.projectId)+'/library',{archiveTargetDir:root});
       if (!window.confirm('项目目录将设为 '+preview.archiveTargetDir+'，所在磁盘可用 '+bytes(preview.free)+
         '。确认执行归档时才创建文件夹，已有档案不会移动。问答以明文保存，请检查同步和共享范围。')) return;
       await saveTarget(p,preview.archiveTargetDir,true);
-      path.value=p.archiveTargetDir;
       notice('项目归档位置已保存');
     })),
     button('保存位置', () => run(async () => {
       await saveTarget(p, path.value.trim());
-      path.value = p.archiveTargetDir;
       notice('归档位置已保存');
-    }), '', !p.docs.length && p.projectId === 'unclaimed'), archiveOptions());
+    }), '', !p.docs.length && p.projectId === 'unclaimed'));
 }
 
 function modelSettings(saved) {
@@ -1170,181 +1164,6 @@ function materialAnalysis(project, candidates, chosen, recommendations, status, 
   return { controls: box('line settings', scope, start, stop, apply, save), cancel };
 }
 
-function collectOutputs(project, materials, outputsOnly = false) {
-  const title = outputsOnly ? '汇总项目产出' : '归档项目资料';
-  const groups = { doc: [], code: [], image: [], other: [], all: materials.items };
-  const labels = { doc: '文档', code: '代码与配置', image: '图片与媒体', other: '其他文件', all: '所有类型' };
-  const archived = item => item.archived && !item.copyUnavailable && !item.staleArchive;
-  const suggested = item => item.output.kind === 'output' && item.projectIds.length === 1;
-  for (const item of materials.items) {
-    const kind = item.output.kind === 'source' ? 'code' :
-      /\.(rtf|od[stp]|wps|et|dps|xlsm|docm|pptm)$/i.test(item.displayPath) ? 'doc' :
-      /\.(mp[34]|wav|mov|webm|avi|m4a|flac|bmp|tiff?|heic)$/i.test(item.displayPath) ? 'image' : fileGroup(item);
-    groups[kind].push(item);
-  }
-  const candidates = groups.doc.filter(i => available(i) && !archived(i));
-  const defaults = candidates.filter(i => !outputsOnly || suggested(i));
-  const chosen = new Set(defaults);
-  const recommendations = new Map(), decisions = new Map();
-  const aiStatus = el('small', '', candidates.length
-    ? '手动发起后仅提供归档建议，不参与清理。'
-    : '没有待归档文档。可分析非文档的文件名和来源线索，仅供复核。');
-  const others = [...groups.code,...groups.image,...groups.other].filter(i=>available(i)&&!archived(i));
-  const analysis = materialAnalysis(project, candidates, chosen, recommendations, aiStatus, show, decisions, others);
-  const target = field('项目归档文件夹', project.draft ?? project.archiveTargetDir ?? '');
-  const tabs = select(Object.entries(groups).map(([k, list]) => [k, labels[k] + ' · ' + list.length]),
-    groups.doc.length ? 'doc' : 'all', '文件分类');
-  const filter = select([['all','全部状态'], ['new','新增或更新'], ['archived','已归档'], ['selected','已勾选'],
-    ...(outputsOnly ? [['output','明确产出'], ['reviewSource','来源待确认']] : []),
-    ...Object.entries(adviceLabels).map(([k,v]) => [k, 'AI · ' + v])], 'all', '文件状态');
-  function visible() {
-    return groups[tabs.value].filter(i => {
-      switch (filter.value) {
-        case 'all': return true;
-        case 'selected': return chosen.has(i);
-        case 'new': return !archived(i);
-        case 'archived': return archived(i);
-        case 'output': return suggested(i);
-        case 'reviewSource': return !suggested(i);
-        default: return decisions.get(i.itemId) === filter.value;
-      }
-    });
-  }
-  const selectVisible = button('全选当前结果', () => {
-    visible().filter(available).forEach(i => chosen.add(i)); show();
-  });
-  const list = box('details'), total = el('strong', 'grow');
-  const confirm = button('确认复制', () => run(async () => {
-    const value = target.value.trim();
-    if (!value || !chosen.size) throw new Error('请选择文件并填写项目归档文件夹');
-    analysis?.cancel();
-    const hidden=[...chosen].filter(i=>!visible().includes(i)).length;
-    if(hidden) {tabs.value='all';filter.value='selected';show();throw Error('有 '+hidden+' 份勾选在筛选外，已列出全部勾选，请再次核对。');}
-    if (value !== project.archiveTargetDir) await saveTarget(project, value);
-    const selectedItems = [...chosen];
-    await queueArchive({
-      projectId: project.projectId, itemIds: selectedItems.map(i => i.itemId),
-      projectMaterials: true, classify: true, expectedTarget:project.archiveTargetDir,
-      onConflict: 'version', writeRedirectStub: false, trashSourceAfterVerify: false
-    }, selectedItems);
-  }, '正在生成归档预览…'), 'primary');
-  function update() {
-    const counts = ['doc','code','image','other'].map(k => [labels[k], groups[k].filter(i => chosen.has(i)).length]);
-    total.textContent = '已选 ' + chosen.size + ' 份 · ' + bytes(size([...chosen])) + '  ' +
-      counts.filter(([,n]) => n).map(([label,n]) => label + ' ' + n).join(' / ');
-    confirm.disabled = !chosen.size || !target.value.trim();
-  }
-  function show() {
-    const rows = visible();
-    selectVisible.disabled = !rows.length;
-    selectVisible.textContent = '全选当前结果（' + rows.length + '）';
-    list.replaceChildren();
-    if (!rows.length) list.append(empty('当前分类没有文件'));
-    let offset = 0;
-    function more() {
-      for (const item of rows.slice(offset, offset + 100)) {
-        const toggle = check(item.displayPath, chosen.has(item), yes => {
-          if (yes) chosen.add(item); else chosen.delete(item);
-          update();
-        }, item.locked);
-        const reason = [tools[item.toolId], archived(item) && '已归档', item.output.reason, item.projectIds.length > 1 && '关联多个项目',
-          item.staleArchive && '原件已更新', item.locked && '使用中', bytes(item.sizeBytes)].filter(Boolean).join(' · ');
-        list.append(el('label', 'line detail', toggle, box('grow', item.displayPath, el('small', '', reason),
-          recommendations.has(item.itemId) ? el('strong', '', recommendations.get(item.itemId)) : null)));
-      }
-      offset += 100;
-      if (rows.length > offset) {
-        const next = button('继续显示（剩余 ' + (rows.length - offset) + ' 份）', () => { next.remove(); more(); });
-        list.append(next);
-      }
-    }
-    more();
-    list.scrollTop = 0;
-    update();
-  }
-  tabs.onchange = show;
-  filter.onchange = () => { if (['keep','review','skip'].includes(filter.value)) tabs.value='all'; show(); };
-  target.oninput = update;
-  show();
-  popup(title + ' · ' + project.name,
-    el('strong','',title+'，共 '+materials.items.length+' 项，其中 '+materials.items.filter(i=>!visibleFiles.has(i.itemId)).length+' 项未在当前列表显示'),
-    el('small', '', outputsOnly
-      ? '默认只选来源明确的新增或更新文档。AI 同时分析来源待确认的文档。'
-      : '默认选择新增或更新的文档，包含原始资料和 AI 产出。切换分类保留勾选。'),
-    ...(materials && !project.isScanDir ? [el('small', '', '还有未关联的文件？请先通过「添加本地项目目录」补充资料。')] : []),
-    ...(materials?.truncated ? [el('strong', 'orange', '扫描已达 5,000 份上限或部分目录无法读取，本次仅含已扫描资料。')] : []),
-    box('line settings', tabs, filter, selectVisible, button('清空全部', () => { chosen.clear(); show(); })),
-    ...(candidates.length || others.length ? [analysis.controls] : []), aiStatus, list,
-    el('small', '', '按文件类型分目录复制，保留原件。同名不同内容保留版本，不写入跳转说明。'), target,
-    box('line', total, confirm));
-}
-
-function archive(items) {
-  const outputs = items.filter(isOutput);
-  const others = count(items) - count(outputs);
-  const breakdown = '已选 ' + count(items) + ' 份：文档 ' + count(outputs) + ' 份 · 代码/图片/其他 ' + others + ' 份';
-  const picker = select([], '', '归档项目');
-  const path = field('归档文件夹，例如 ~/Documents/AI 归档');
-  const warning = box('orange', '所选文件来自不同项目，请按项目分别归档。');
-  let batch = items;
-  picker.onchange = () => {
-    const p = projects.get(picker.value);
-    path.value = p?.draft ?? p?.archiveTargetDir ?? '';
-  };
-  const archiveMode = select([
-    ['classified','按文件类型分目录归档'],
-    ['direct', '单文档直接归档（适合 MD / HTML / Office / PDF）'],
-    ['folder', '按子目录整批归档（适合代码 / JSON 打包）'],
-  ], 'classified', '归档方式');
-  const today = formatTime(new Date()).slice(0, 10).replaceAll('-', '');
-  const folder = field('归档子目录名', '归档_' + today);
-  archiveMode.onchange = () => { folder.hidden = archiveMode.value !== 'folder'; };
-  archiveMode.onchange();
-  const keepOnlyDocs = '仅归档文档（跳过代码/JSON与图片）';
-  const autoTrash = '校验后同盘暂存原件，7 天后移入系统回收站';
-  const trashSource = check(autoTrash, false, updateConfirm);
-  const confirm = button('', () => run(async () => {
-    const p = projects.get(picker.value);
-    const subdir = archiveMode.value === 'folder' ? folder.value.trim() : '';
-    if (!path.value.trim()) throw new Error('请填写归档文件夹。');
-    if (archiveMode.value === 'folder' && (!subdir || /[\\/:*?"<>|]|\.$/.test(subdir))) {
-      throw new Error('请输入一个有效的子目录名，不要包含路径。');
-    }
-    if (trashSource.checked) {
-      if (!window.confirm('校验后将把本次新复制的单文件原件移出原位置，同盘暂存 7 天后移入系统回收站（最多 ' + count(batch) + ' 份）。确定继续？')) return;
-      $('progress').textContent = '正在生成归档预览…';
-    }
-    if (path.value.trim() !== p.archiveTargetDir) await saveTarget(p, path.value.trim());
-    const targetDir = subdir ? p.archiveTargetDir.replace(/[\\/]+$/, '') + '/' + subdir : p.archiveTargetDir;
-    const selectedItems = [...batch];
-    await queueArchive({ itemIds: selectedItems.map(i => i.itemId), projectId: p.projectId,
-      targetDir, classify:archiveMode.value==='classified', onConflict: conflict, writeRedirectStub: stub, trashSourceAfterVerify: trashSource.checked }, selectedItems);
-  }, '正在生成归档预览…'), 'primary');
-  function updateConfirm() {
-    confirm.textContent = '确认归档 ' + count(batch) + ' 份' + (trashSource.checked ? '，校验后暂存原件' : '，保留原件');
-  }
-  function updateBatch(onlyDocs) {
-    batch = onlyDocs ? outputs : items;
-    const choices = [...projects.values()].filter(p => batch.every(i =>
-      i.projectIds.includes(p.projectId) || i.projectIds.includes('unclaimed')));
-    const preferred = choices.find(p => p.projectId === picker.value) ||
-      choices.find(p => mode === 'projects' && scope === p.projectId) ||
-      choices.find(p => batch[0].projectIds.includes(p.projectId)) || choices[0];
-    confirm.disabled = picker.disabled = path.disabled = !preferred;
-    warning.hidden = !!preferred;
-    const previous = picker.value;
-    picker.replaceChildren(...choices.map(p => new Option(p.name, p.projectId)));
-    picker.value = preferred?.projectId || '';
-    if (previous !== picker.value) picker.onchange();
-    updateConfirm();
-  }
-  updateBatch(false);
-  popup('归档到项目', el('strong', '', breakdown),
-    ...(outputs.length && others ? [el('label', '', check(keepOnlyDocs, false, updateBatch), keepOnlyDocs)] : []),
-    warning, picker, path, el('small', '', '此位置将保存为项目归档文件夹。'),
-    archiveMode, folder, archiveOptions(), el('label', '', trashSource, autoTrash),
-    el('small', '', '仅暂存本次新复制并校验的单个文件。跳过、失败、使用中的原件均保留。目录组只复制，不支持自动撤销。撤销时不自动删除搬家纸条。'), confirm);
-}
 function copyButton(label, value) {
   const b = button(label, async () => {
     try { await navigator.clipboard.writeText(value); b.textContent = '已复制'; }
@@ -1354,25 +1173,15 @@ function copyButton(label, value) {
 }
 
 function sessionActions(s) {
-  return box('line shortcuts', button('整理对话', () => sessionCleanup([s])), button('重命名对话', () => rename([s])), button('生成续聊包', () => handoff(s), 'primary'));
+  return box('line shortcuts', button('整理对话', () => sessionCleanup([s],s.projectIds.length===1 ? projects.get(s.projectIds[0]) : undefined)), button('重命名对话', () => rename(s)), button('生成续聊包', () => handoff(s), 'primary'));
 }
 const renameTemplate = '{MMDD}|{type}|{topic}';
-function renameActions(visibleSessions, needsFormat) {
-  return box('line card settings', box('grow', el('strong', '', '共 ' + visibleSessions.length + ' 个对话 · ' +
-    needsFormat.length + ' 个待规范命名'), el('small', '', '范围为当前筛选，预览后可逐条编辑并勾选。')),
-    button('一键规范对话名 (' + needsFormat.length + ')', () =>
-      previewRename(needsFormat, { template: renameTemplate }), 'primary', !needsFormat.length),
-    button('手动批量重命名 (' + visibleSessions.length + ')', () => rename(visibleSessions, true),
-      '', !visibleSessions.length));
-}
-
-function rename(list, batch = false) {
-  if (batch) list = list.filter(isMainSession);
-  const input = field(batch ? '改名模板' : '新对话名', batch ? renameTemplate : sessionName(list[0]));
-  popup(batch ? '批量重命名' : '重命名对话', input, button('预览新名称', () => {
+function rename(session) {
+  const input = field('新对话名', sessionName(session));
+  popup('重命名对话', input, button('预览新名称', () => {
     const value = input.value.trim();
     if (!value) return input.focus();
-    previewRename(list, batch ? { template: value } : { overrides: { [sessionKey(list[0])]: { customTitle: value } } });
+    previewRename([session], { overrides: { [sessionKey(session)]: { customTitle: value } } });
   }, 'primary'));
 }
 function previewRename(list, options) {
@@ -1456,15 +1265,6 @@ function handoff(s) {
   }), 'primary'));
 }
 
-function historyView(list) {
-  $('content').append(conversationActions(list), box('line tabs', el('h2', 'grow', '对话管理'),
-    button('批量重命名', () => rename(list, true), '', !list.length),
-    button('查看操作与归档历史', () => run(records))));
-  for (const s of list) $('content').append(box('line card row', badge(s.toolId),
-    box('grow', el('strong', 'clip', titleOf(s)), el('small', '', (s.isLocalAlias ? '本机别名 · ' : '') +
-      '创建 '+formatTime(s.createdAt)+' · 活跃 '+formatTime(s.updatedAt) + ' · ' + count(s.docs) + ' 个文件')), sessionActions(s)));
-  if (!list.length) $('content').append(empty('没有匹配的对话'));
-}
 async function records() {
   const { projectIds } = await request('archives');
   const picker = select([['','最近操作'], ...projectIds.map(id =>
@@ -1699,7 +1499,7 @@ function renderJobs() {
   if (!center.open) return;
   const list = $('jobList');
   const previous = new Map([...list.children].map(card => [card.dataset.id, card]));
-  const ordered = [...jobs.values()].sort((a, b) =>
+  const ordered = [...jobs.values()].filter(job => AgentBayLogic.matchesJob(job, $('jobFilter').value)).sort((a, b) =>
     Number(activeJob(b)) - Number(activeJob(a)) || Date.parse(b.createdAt) - Date.parse(a.createdAt));
   if (!ordered.length) { list.replaceChildren(empty('暂无归档任务')); return; }
   for (const [index, job] of ordered.entries()) {
@@ -1721,7 +1521,8 @@ function renderJobs() {
     }
     if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
   }
-  for (const [id, card] of previous) if (!jobs.has(id)) card.remove();
+  const visible = new Set(ordered.map(job => job.id));
+  for (const [id, card] of previous) if (!visible.has(id)) card.remove();
 }
 
 async function changeJob(job, action, file) {
@@ -1785,12 +1586,17 @@ async function refreshJobs() {
 
 function openJobs() {
   $('sidebar').classList.remove('expanded');
-  if (!center.open) center.showModal();
+  if (!center.open) {
+    $('jobFilter').value = 'all';
+    center.showModal();
+  }
   renderJobs();
   refreshJobs();
 }
 $('jobs').prepend(icon('clock'));
 $('jobs').onclick = openJobs;
+$('jobFilter').onchange = renderJobs;
+$('jobHistory').onclick = () => run(records);
 $('reloadJobs').onclick = refreshJobs;
 $('closeJobs').onclick = () => center.close();
 window.addEventListener('focus', refreshJobs);

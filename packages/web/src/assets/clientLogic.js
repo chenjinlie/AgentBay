@@ -315,7 +315,18 @@
     return !day || dayKey(iso).startsWith(day);
   }
 
+  function matchesJob(job, filter) {
+    switch (filter) {
+      case 'active': return ['queued', 'running', 'paused', 'undoing'].includes(job.status);
+      case 'completed': return job.status === 'completed' || job.status === 'undone';
+      case 'error': return !!job.unconfirmed || ['failed', 'partial'].includes(job.status);
+      case 'undo': return !!job.canUndo && !['queued', 'running', 'undoing'].includes(job.status);
+      default: return true;
+    }
+  }
+
   root.AgentBayLogic = {
+    matchesJob,
     backup, pending, safe, fileGroup, isDocument, organizeTasks, organizeCounts,
     waitingOrganizeItems, exceptionReason, workbenchStatus, projectCounts, projectDetailItems,
     workbenchCounts: projectCounts, projectStats: projectCounts,

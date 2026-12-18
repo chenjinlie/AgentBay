@@ -264,7 +264,7 @@ textarea {resize:vertical;min-height:76px}
 .icon.clock {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M21%2012a9%209%200%201%201-9-9%209%209%200%200%201%209%209%20M12%207v5l3%202%22%2F%3E%3C%2Fsvg%3E")}
 .icon.refresh {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M20%209a8%208%200%201%200%200%206M20%204v5h-5%22%2F%3E%3C%2Fsvg%3E")}
 .icon.searchIcon {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M17%2010a7%207%200%201%201-14%200%207%207%200%200%201%2014%200%20M15%2015l6%206%22%2F%3E%3C%2Fsvg%3E")}
-.icon.grid {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M4%204h6v6H4z%20M14%204h6v6h-6z%20M4%2014h6v6H4z%20M14%2014h6v6h-6z%22%2F%3E%3C%2Fsvg%3E")}
+.icon.home,.icon.grid {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M4%204h6v6H4z%20M14%204h6v6h-6z%20M4%2014h6v6H4z%20M14%2014h6v6h-6z%22%2F%3E%3C%2Fsvg%3E")}
 .icon.moon {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M21%2013A9%209%200%201%201%2011%203a8%208%200%200%200%2010%2010Z%22%2F%3E%3C%2Fsvg%3E")}
 .icon.sun {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M17%2012a5%205%200%201%201-10%200%205%205%200%200%201%2010%200%20M12%202v2%20M12%2020v2%20M2%2012h2%20M20%2012h2%20M5%205l1%201%20M18%2018l1%201%20M5%2019l1-1%20M18%206l1-1%22%2F%3E%3C%2Fsvg%3E")}
 .icon.file {--glyph:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20stroke%3D%22black%22%20stroke-width%3D%221.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M5%202h9l5%205v15H5z%20M14%202v6h5%20M9%2012h6%20M9%2016h5%22%2F%3E%3C%2Fsvg%3E")}
@@ -299,3 +299,38 @@ textarea {resize:vertical;min-height:76px}
 #modal .settings {padding:0;gap:8px}
 #modal .details {min-height:120px}
 #modal .settings select {max-width:100%}
+
+/* Project dashboard and compact navigation */
+#filters:empty {display:none}
+.workbench,.storage-summary {padding:18px 20px;margin:16px 0}
+.workbench>.line.meta {margin:10px 0 6px;white-space:normal}
+.workbench>small {display:block;margin-top:6px}
+.workbench-row:last-child {padding-bottom:0}
+.tabs>.filter-bar {margin:0}
+#actions>.settings:not(.card) {padding:0}
+@media(max-width:660px) {
+  .workbench,.storage-summary {padding:12px}
+  .tabs>.filter-bar label {padding:0;margin:0}
+}
+.workbench-projects {margin-top:12px}
+.workbench-row,.workbench-metrics {flex-wrap:wrap;gap:6px}
+.workbench-row {border-top:1px solid var(--line);padding:10px 0}
+.workbench-row>.grow {min-width:135px}
+.workbench-row .project-link {max-width:100%;padding:0;color:var(--accent);font-weight:600}
+.workbench-row button:not(.project-link) {min-width:82px}
+.workbench-metrics {margin-block:14px}
+.workbench-metrics button {flex:1;background:var(--soft);font-weight:600;padding:14px 10px}
+.workbench-row button:hover,.workbench-metrics button:hover {background:var(--tint);color:var(--accent)}
+#jobCenter>.line,.storage-stats,#actions>.line {flex-wrap:wrap}
+.storage-stat-group {margin:12px 0}
+.storage-stats {display:flex;gap:6px}
+.storage-stats button {background:var(--soft)}
+#modal details>summary {cursor:pointer}
+@media(max-width:660px) {
+  .workbench-row>.grow {flex-basis:100%}
+  .workbench-row button:not(.project-link) {padding-inline:4px;min-width:60px;flex:1}
+  .workbench-metrics button {flex-basis:40%}
+  #actions .line,#content .line,#modal .line {flex-wrap:wrap}
+  #actions select,#content select,#modal select {max-width:100%}
+  #jobCenter h2 {flex-basis:55%}
+}

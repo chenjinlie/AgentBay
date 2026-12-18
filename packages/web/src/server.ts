@@ -199,6 +199,8 @@ export function createServer(options: ServerOptions = {}) {
     reply.type('text/javascript; charset=utf-8').send(await asset('organize.js')));
   app.get('/assets/sessionCleanup.js', async (_req, reply) =>
     reply.type('text/javascript; charset=utf-8').send(await asset('sessionCleanup.js')));
+  app.get('/assets/archiveDialog.js', async (_req, reply) =>
+    reply.type('text/javascript; charset=utf-8').send(await asset('archiveDialog.js')));
   app.get('/assets/app.js', async (_req, reply) =>
     reply.type('text/javascript; charset=utf-8').send(await asset('app.js')));
   app.get('/assets/styles.css', async (_req, reply) =>
@@ -642,6 +644,9 @@ export function createServer(options: ServerOptions = {}) {
     const root=safeTarget(req.body.archiveTargetDir);
     if (!root || snapshot.scanRoots.some(dir=>contains(dir,root)||contains(root,dir)))
       return reply.code(400).send({error:'请选择与扫描范围分离的归档根目录'});
+    // Transcript export may create the project folder, never a missing library root.
+    const library = await lstat(root).catch(() => undefined);
+    if (!library?.isDirectory()) return reply.code(409).send({error:'归档根目录不存在或不可用，请选择已有文件夹并检查磁盘连接'});
     const label=project.name.replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').slice(0,60).replace(/[ .]+$/,'') || '项目';
     const target=safeTarget(path.join(root,label+'-'+projectKey(project.projectId).slice(0,10)),false,project.projectId);
     if (!target) return reply.code(400).send({error:'项目目录无效'});

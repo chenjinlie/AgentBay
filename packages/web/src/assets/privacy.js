@@ -1,14 +1,67 @@
 'use strict';
+function defaultArchiveRoot() {
+  try {
+    const value=localStorage.getItem('defaultArchiveRoot');
+    return typeof value==='string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
 async function startPrivateScan() {
   window.addEventListener('storage',event=>{
     if(event.key==='agentbay.scopeChanged') location.reload();
   });
-  $('jobs').before(button('扫描范围与排除',()=>run(()=>editPrivacy()),'plain'));
   const policy=await request('privacy');
   if (policy.configured) return scan();
   $('scan').onclick=()=>run(()=>editPrivacy());
   $('summary').textContent='请先确认扫描范围';
   return editPrivacy(policy);
+}
+
+function openSettings() {
+  $('sidebar').classList.remove('expanded');
+  const scanned=typeof data!=='undefined' && Boolean(data);
+  const root=field('例如 ~/Documents/AI 归档',defaultArchiveRoot());
+  root.className='grow';
+  root.setAttribute('aria-label','默认归档根目录');
+  const rootStatus=el('small');
+  rootStatus.setAttribute('role','status');
+  rootStatus.hidden=true;
+  const saveRoot=()=>{
+    try {
+      localStorage.setItem('defaultArchiveRoot',root.value.trim());
+      root.value=defaultArchiveRoot();
+      rootStatus.hidden=false;
+      rootStatus.textContent='已保存到本机，仅在项目未填写目录时使用。';
+    } catch {
+      rootStatus.hidden=false;
+      rootStatus.textContent='本机偏好保存失败，请检查浏览器存储权限。';
+    }
+  };
+  root.onkeydown=event=>{ if(event.key==='Enter'){ event.preventDefault(); saveRoot(); } };
+  const themeState=span(document.documentElement.dataset.theme==='dark'?'当前：深色':'当前：浅色');
+  const switchTheme=()=>{
+    setTheme(document.documentElement.dataset.theme!=='dark');
+    try { localStorage.setItem('theme',document.documentElement.dataset.theme); } catch { /* storage unavailable */ }
+    themeState.textContent=document.documentElement.dataset.theme==='dark'?'当前：深色':'当前：浅色';
+  };
+  let storedDays='0';
+  try { storedDays=localStorage.getItem('retentionDays') || '0'; } catch { /* storage unavailable */ }
+  const days=/^\d+$/.test(storedDays)?Number(storedDays):0;
+  popup('系统设置',
+    el('small','','隐私范围与偏好保存在本机，不会自动更改已配置项目的归档位置。'),
+    box('line settings',button('扫描范围与排除',()=>run(()=>editPrivacy(),'正在读取扫描范围…')),span('选择参与扫描的工具并排除路径','grow')),
+    box('line settings',el('strong','','默认归档根目录'),root,button('保存',saveRoot)),
+    rootStatus,
+    el('small','','在项目中留空路径，点击「从归档根目录生成」并确认即可。已有位置不变。'),
+    box('line settings',button('保留天数',retentionView,'',!scanned),span(days===0?'当前：永久保留':'当前：'+days+' 天','grow')),
+    !scanned?el('small','','尚未完成扫描，依赖扫描结果的保留期限设置暂不可用。'):null,
+    box('line settings',button('模型设置',()=>run(async()=>{
+      const saved=await request('ai/settings');
+      modelSettings(saved);
+    },'正在读取模型配置…')),span('按需读取本机模型配置','grow')),
+    box('line settings',button('外观',switchTheme),themeState));
 }
 
 async function editPrivacy(policy) {

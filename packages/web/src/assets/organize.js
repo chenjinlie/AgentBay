@@ -53,7 +53,7 @@ async function versionView(project) {
   if(!groups.length) rows.append(empty('当前没有同一来源的多份归档'));
   const actions=box('line');
   if(token && candidates.length) actions.append(button('保留最新版，回收 '+candidates.length+' 份旧副本',()=>run(async()=>{
-    if(!window.confirm('以下旧副本将移入系统回收站，不能再从任务中心撤销。保留原件和已核验的新副本。\n'+
+    if(!window.confirm('以下旧副本将移入系统回收站，不能再从任务与记录撤销。保留原件和已核验的新副本。\n'+
       candidates.join('\n')+'\n确认回收？')) return;
     const {retired,unresolved}=await request('archive-versions',{projectId:project.projectId,confirm:token});
     popup('版本处理结果',el('strong','','已回收 '+retired+' 份 · 待复核 '+unresolved.length+' 份'),
@@ -167,7 +167,7 @@ async function organize(all,waiting) {
       if(t.p && !t.target && t.p.projectId!=='unclaimed' && t.kind!=='改名')
         info.append(button('去设置归档位置',()=>{
           if(tasks.some(r=>r.checked)&&!window.confirm('离开将清空当前勾选，是否继续？'))return;
-          modal.close();scope=t.p.projectId;search.value='';render();
+          modal.close();navigate('projects',t.p.projectId);
         },'plain'));
       if(t.kind==='改名') {
         if(t.preview?.needsConfirmation) info.append(el('small','orange','日期或主题待确认，请手动勾选'));
@@ -390,7 +390,7 @@ async function organize(all,waiting) {
       const files=new Map((job.files||[]).map(f=>[f.itemId,f]));
       for(const t of batch) {
         const file=files.get(t.item.itemId);
-        if(!file) {setResult(t,'unknown','任务明细中未找到该项，请查看任务中心');continue;}
+        if(!file) {setResult(t,'unknown','任务明细中未找到该项，请查看任务与记录');continue;}
         const [state,text]=fileOutcome(file,job);
         setResult(t,state,text);
       }
@@ -412,7 +412,7 @@ async function organize(all,waiting) {
         } catch(e) {
           const state=errorState(e);
           for(const t of batch) setResult(t,state,state==='failed'?(e.message||'归档任务提交失败'):
-            '提交结果未确认，请查看任务中心'+(e.message?'：'+e.message:''));
+            '提交结果未确认，请查看任务与记录'+(e.message?'：'+e.message:''));
         }
       }
     }
@@ -433,7 +433,7 @@ async function organize(all,waiting) {
       showChosen();drawPlan();
     },'',!retry.size);
     popup('本次整理结果',resultSummary,log,
-      box('line',button('查看任务中心',()=>{stopTracking();modal.close();openJobs();}),retryBtn));
+      box('line',button('查看任务与记录',()=>{stopTracking();modal.close();openJobs();}),retryBtn));
   }
   drawPlan();
 }

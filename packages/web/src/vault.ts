@@ -20,7 +20,8 @@ async function dpapi(operation: 'Protect' | 'Unprotect', input: string): Promise
     const fail = () => reject(new Error('Windows 密钥处理失败，请使用原 Windows 账户或重新输入密钥。'));
     const proc = execFile(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(script, 'utf16le').toString('base64')], {
-      windowsHide: true, timeout: 15000, maxBuffer: 128 * 1024, encoding: 'utf8',
+      // Cold PowerShell startup can exceed 15s on a busy Windows runner.
+      windowsHide: true, timeout: 45000, maxBuffer: 128 * 1024, encoding: 'utf8',
     }, (error, stdout) => {
       if (error || !stdout || Buffer.from(stdout, 'base64').toString('base64') !== stdout) return fail();
       resolve(stdout);
