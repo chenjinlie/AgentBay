@@ -36,6 +36,7 @@ export class AgentBayLedger {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS archive_moves (id INTEGER PRIMARY KEY, project TEXT, data TEXT, undone INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS archive_roots (dir TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS workspace_review (id INTEGER PRIMARY KEY, checkpoint TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS conversation_copies (
@@ -181,6 +182,65 @@ export class AgentBayLedger {
 
   removeScanDir(dirPath: string): void {
     this.db.prepare('DELETE FROM scan_directories WHERE dir_path = ?').run(path.resolve(dirPath));
+  }
+
+  titleHistory() {
+    const history = new Map<string, Set<string>>();
+    for (const row of this.db.prepare("SELECT item_id,source_path FROM operation_ledger WHERE op_type='rename' AND status='completed'").all()) {
+      const key = String(row.item_id);
+      if (!history.has(key)) history.set(key,new Set());
+      history.get(key)!.add(String(row.source_path));
+    }
+    return history;
+  }
+
+  lastMove(projectId: string): {from:string;to:string;digest:string;previous:string} | undefined {
+    const row=this.db.prepare('SELECT data FROM archive_moves WHERE project=? AND undone=0 ORDER BY id DESC LIMIT 1').get(projectId);
+    return row && JSON.parse(String(row.data));
+  }
+
+  // Paths, job receipts and the rollback record must change together.
+  moveArchive(projectId:string, from:string, to:string, digest:string, undo:boolean, entries:ArchiveManifestEntry[]) {
+    const inside=(file:string) => {
+      const rel=path.relative(from,file);
+      return !path.isAbsolute(rel) && rel!=='..' && !rel.startsWith('..'+path.sep);
+    };
+    const mapped=(file:string)=>path.join(to,path.relative(from,file));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const project=this.getProject(projectId);
+      if (!project?.archiveTargetDir) throw Error();
+      const previous=project.archiveTargetDir;
+      const last=this.lastMove(projectId);
+      if (undo && (!last || last.from!==to || last.to!==from || last.digest!==digest ||
+        previous!==(last.previous===to ? from : last.previous))) throw Error();
+      const rows=this.db.prepare('SELECT id,* FROM archive_manifests WHERE project_id=? ORDER BY id').all(projectId)
+        .filter(row=>inside(String(row.archived_path)));
+      if (JSON.stringify(rows.map(archiveFromRow))!==JSON.stringify(entries)) throw Error();
+      const update=this.db.prepare('UPDATE archive_manifests SET archived_path=? WHERE id=?');
+      for (const row of rows) update.run(mapped(String(row.archived_path)),row.id);
+      for (const row of this.db.prepare('SELECT id,data FROM archive_jobs').all()) {
+        const job=JSON.parse(String(row.data));
+        if (job.projectId!==projectId || !inside(job.targetDir)) continue;
+        if (!['completed','undone','cancelled'].includes(job.status)) throw Error();
+        job.targetDir=mapped(job.targetDir);
+        job.updatedAt=new Date().toISOString();
+        this.db.prepare('UPDATE archive_jobs SET data=? WHERE id=?').run(JSON.stringify(job),row.id);
+        for(const r of this.db.prepare('SELECT rowid,data FROM archive_job_files WHERE job_id=?').all(row.id)) {
+          const file=JSON.parse(String(r.data));
+          if (['staged','unconfirmed','retiring'].includes(file.status)) throw Error();
+          if (!file.entry) continue;
+          if (!inside(file.entry.archivedPath)) throw Error();
+          file.entry.archivedPath=mapped(file.entry.archivedPath);
+          this.db.prepare('UPDATE archive_job_files SET data=? WHERE rowid=?').run(JSON.stringify(file),r.rowid);
+        }
+      }
+      for(const dir of [from,to]) this.db.prepare('INSERT OR IGNORE INTO archive_roots VALUES (?)').run(dir);
+      if (previous===from) this.upsertProject({...project,archiveTargetDir:to});
+      if (undo) this.db.prepare('UPDATE archive_moves SET undone=1 WHERE id=(SELECT max(id) FROM archive_moves WHERE project=? AND undone=0)').run(projectId);
+      else this.db.prepare('INSERT INTO archive_moves(project,data) VALUES (?,?)').run(projectId,JSON.stringify({from,to,digest,previous}));
+      this.db.exec('COMMIT');
+    } catch(e) { this.db.exec('ROLLBACK'); throw e; }
   }
 
   archiveRoots(): string[] {

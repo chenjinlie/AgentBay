@@ -2,6 +2,17 @@
 
 let sessionPanel = 'chats', sessionPanelDay = '';
 
+function sessionSearchTitles(s) {
+  const original=Array.isArray(s?.originalTitles)?s.originalTitles:[];
+  return [s?.canonicalTitle,s?.nativeTitle,...original]
+    .filter(title=>typeof title==='string'&&title.trim());
+}
+
+function sessionTitleMatches(s,term) {
+  if(!term)return true;
+  return sessionSearchTitles(s).some(title=>title.toLowerCase().includes(term));
+}
+
 function conversationActions(list,project) {
   return box('line settings',...(project && project.projectId!=='unclaimed' ?
     [button('项目索引与复盘',()=>reviewProject(project,list.length))] : []),button('整理对话 · '+list.length,()=>sessionCleanup(list,project),'',!list.length));
@@ -46,13 +57,15 @@ function openBatchRename(list) {
 }
 
 function renderSessions(q,items) {
-  const matches=(...parts)=>parts.filter(Boolean).join(' ').toLowerCase().includes(q);
+  const term=String(q||'').toLowerCase();
+  const matches=(...parts)=>parts.filter(Boolean).join(' ').toLowerCase().includes(term);
+  const matchesSession=s=>sessionTitleMatches(s,term)||matches(titleOf(s),s.toolId,tools[s.toolId],...projectNames(s));
   const projectNames=s=>(s.projectIds||[]).map(id=>projects.get(id)?.name||id).filter(Boolean);
   const scoped=scope?sessions.get(scope):null;
   const candidates=scope?(scoped&&visibleSession(scoped)?[scoped]:[]):[...sessions.values()].filter(visibleSession);
   const matched=candidates.filter(s=>
     (!sessionPanelDay||formatTime(s.updatedAt).startsWith(sessionPanelDay))&&
-    (!q||matches(titleOf(s),s.toolId,tools[s.toolId],...projectNames(s))));
+    matchesSession(s));
   const refresh=()=>{page=0;render();};
   const inFiles=sessionPanel==='files';
   $('summary').textContent=matched.length+' 条匹配对话 · '+items.length+' 个关联文件（筛选前）';
@@ -77,9 +90,9 @@ function renderSessions(q,items) {
     const docsForFiles=source.filter(i=>{
       const owner=sessions.get(sessionKey(i));
       if(sessionPanelDay&&!(owner&&formatTime(owner.updatedAt).startsWith(sessionPanelDay)))return false;
-      if(!q)return true;
+      if(!term)return true;
       if(matchedKeys.has(sessionKey(i)))return true;
-      return matches(i.displayPath,i.toolId,tools[i.toolId],owner&&titleOf(owner),
+      return matches(i.displayPath,i.toolId,tools[i.toolId],owner&&titleOf(owner),...(owner?sessionSearchTitles(owner):[]),
         ...(i.projectIds||[]).map(id=>projects.get(id)?.name||id));
     });
     documents(docsForFiles);
@@ -95,14 +108,23 @@ function renderSessions(q,items) {
     $('content').append(empty('没有匹配的对话'));
     return;
   }
-  for(const s of matched){
-    const projectsText=projectNames(s).join('、');
-    $('content').append(box('line card row',badge(s.toolId),
-      box('grow',el('strong','clip',titleOf(s)),
-        el('small','',(s.isLocalAlias?'本机别名 · ':'')+'创建 '+formatTime(s.createdAt)+' · 活跃 '+formatTime(s.updatedAt)+
-          ' · '+count(s.docs)+' 个文件'+(projectsText?' · '+projectsText:''))),
-      button('阅读问答',()=>readSession(s)),sessionActions(s)));
+  let offset=0;
+  function more(){
+    for(const s of matched.slice(offset,offset+80)){
+      const projectsText=projectNames(s).join('、');
+      $('content').append(box('line card row',badge(s.toolId),
+        box('grow',el('strong','clip',titleOf(s)),
+          el('small','',(s.isLocalAlias?'本机别名 · ':'')+'创建 '+formatTime(s.createdAt)+' · 活跃 '+formatTime(s.updatedAt)+
+            ' · '+count(s.docs)+' 个文件'+(projectsText?' · '+projectsText:''))),
+        button('阅读问答',()=>readSession(s)),sessionActions(s)));
+    }
+    offset+=80;
+    if(offset<matched.length){
+      const next=button('继续显示',()=>{next.remove();more();});
+      $('content').append(next);
+    }
   }
+  more();
 }
 
 async function copyLibrary() {
@@ -110,23 +132,36 @@ async function copyLibrary() {
   const query=field('搜索标题或工具'), list=box('details');
   function display(){
     list.replaceChildren();
-    for(const c of copies){
+    const term=query.value.trim().toLowerCase();
+    const matched=copies.filter(c=>{
       const toolName=tools[c.key.split(':')[0]];
-      if(!(c.title+' '+toolName).toLowerCase().includes(query.value.trim().toLowerCase()))continue;
-      list.append(box('line detail',box('grow',c.title,el('small','',toolName+' · '+formatTime(c.saved)+' · '+bytes(c.bytes)+' → '+bytes(c.size)+(c.removed?' · 已从原工具删除':''))),
-        button('查看问答',()=>run(async()=>{
-          const copy=await request('conversations/copies/'+c.id);
-          const answer=el('pre'); answer.hidden=true;
-          popup(copy.title,box('line',button('返回对话库',()=>run(copyLibrary)),copyButton('复制问答',copy.text),
-            button('AI 重新分析',()=>run(async()=>{
-              const model=await request('ai?task=archive');
-              if(!model.origin)throw Error('请先配置归档模型');
-              if(!window.confirm('将用户问题和助手回答的首尾片段（合计最多 12000 字）发送给 '+model.origin+' 的 '+model.model+'，可能包含敏感信息并产生费用。继续？'))return;
-              const res=await request('ai/copy',{id:c.id,revision:model.revision});
-              answer.hidden=false;answer.textContent=res.answer;
-            }),'primary')),answer,el('pre','',copy.text));
-        }))));
+      return (c.title+' '+toolName).toLowerCase().includes(term);
+    });
+    let offset=0;
+    function more(){
+      for(const c of matched.slice(offset,offset+80)){
+        const toolName=tools[c.key.split(':')[0]];
+        list.append(box('line detail',box('grow',c.title,el('small','',toolName+' · '+formatTime(c.saved)+' · '+bytes(c.bytes)+' → '+bytes(c.size)+(c.removed?' · 已从原工具删除':''))),
+          button('查看问答',()=>run(async()=>{
+            const copy=await request('conversations/copies/'+c.id);
+            const answer=el('pre'); answer.hidden=true;
+            popup(copy.title,box('line',button('返回对话库',()=>run(copyLibrary)),copyButton('复制问答',copy.text),
+              button('AI 重新分析',()=>run(async()=>{
+                const model=await request('ai?task=archive');
+                if(!model.origin)throw Error('请先配置归档模型');
+                if(!window.confirm('将用户问题和助手回答的首尾片段（合计最多 12000 字）发送给 '+model.origin+' 的 '+model.model+'，可能包含敏感信息并产生费用。继续？'))return;
+                const res=await request('ai/copy',{id:c.id,revision:model.revision});
+                answer.hidden=false;answer.textContent=res.answer;
+              }),'primary')),answer,el('pre','',copy.text));
+          }))));
+      }
+      offset+=80;
+      if(offset<matched.length){
+        const next=button('继续显示',()=>{next.remove();more();});
+        list.append(next);
+      }
     }
+    more();
     if(!list.childElementCount)list.append(empty('没有匹配的压缩记录'));
   }
   query.oninput=display;display();
@@ -142,10 +177,13 @@ function sessionCleanup(list,project){
   const query=field('搜索对话标题'), rows=box('details'), status=el('small'), total=el('strong','grow');
   let cancelled=false,running=false;
   const key=sessionKey;
-  const visible=()=>list.filter(s=>titleOf(s).toLowerCase().includes(query.value.trim().toLowerCase()) &&
+  const visible=()=>{
+    const term=query.value.trim().toLowerCase();
+    return list.filter(s=>(sessionTitleMatches(s,term)||titleOf(s).toLowerCase().includes(term)) &&
     (source.value==='all'||source.value===s.toolId) &&
     (unknown.checked ? formatTime(s.updatedAt)==='未知' : !date.value||formatTime(s.updatedAt).startsWith(date.value)) &&
     (filter.value==='all'||chosen.has(key(s))));
+  };
   const stop=button('停止后续批次',()=>{cancelled=true;stop.disabled=true;});
   modal.addEventListener('close',()=>{cancelled=true;},{once:true});
   async function processBatches(exporting=false){

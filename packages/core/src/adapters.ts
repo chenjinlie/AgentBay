@@ -13,6 +13,7 @@ import { assertPathWithinAllowedRoots, isRedirectStub, rejectSymlinkOrJunction }
 import type { ScanItem, SessionRecord, ToolAdapter, ToolId } from './types.js';
 
 type LockCheck = (item: ScanItem) => Promise<boolean>;
+type ToolRule = ToolRuleFile['rules'][number];
 
 export class ScanRegistry {
   private entries = new Map<string, { item: ScanItem; check?: LockCheck }>();
@@ -128,7 +129,8 @@ async function summarize(dir: string, needsArchive?: ArchiveCheck): Promise<Entr
 }
 
 async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: ArchiveCheck,
-  dir: string, onPartial: (error?: unknown) => void): AsyncGenerator<Entry> {
+  dir: string, onPartial: (error?: unknown) => void,
+  isUniform: (top: string, rule: unknown) => boolean): AsyncGenerator<Entry> {
   const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
     if (dir === root) throw error;
     onPartial(error);
@@ -152,17 +154,13 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
         // A narrower override (e.g. cache/private) must remain independently classified.
         const parts = rel.split('/');
         const top = parts[0].toLowerCase();
-        const uniform = !rules.some(r => {
-          if (r === rule) return false;
-          const [first, ...rest] = r.pattern.toLowerCase().split(/[\\/]/);
-          return (first === top || first.includes('*')) && (rest.length > 0 || first === '**');
-        });
+        const uniform = isUniform(top, rule);
         const depth = parts.length;
         const sharded = top === 'file-history' || top === 'blobs';
         if (depth === 1 && sharded && rule.riskTier !== 'protected') {
           const children = await readdir(file, { withFileTypes: true }).catch(error => { onPartial(error); return []; });
           if (children.some(child => child.isDirectory())) {
-            yield* walk(root, rules, needsArchive, file, onPartial);
+            yield* walk(root, rules, needsArchive, file, onPartial, isUniform);
             continue;
           }
         }
@@ -179,7 +177,7 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
             yield { file: group.single, size: group.size, mtime: group.mtime, identity: group.identity };
           } else if (group.count) yield group;
         } else {
-          yield* walk(root, rules, needsArchive, file, onPartial);
+          yield* walk(root, rules, needsArchive, file, onPartial, isUniform);
         }
       }
     }
@@ -732,19 +730,39 @@ abstract class FileAdapter implements ToolAdapter {
     const sessions = new Map<string, SessionRecord>();
     const artifacts = new Map<string, IndexedArtifact>();
     const needsArchive = (file: string) => !this.options.ledger?.hasArchive(this.toolId, file);
+    const rulePatterns = rules.map(rule => {
+      const [first, ...rest] = rule.pattern.toLowerCase().split(/[\\/]/);
+      return { rule, first, nested: rest.length > 0 || first === '**' };
+    });
+    const uniformCache = new Map<string, ToolRule[]>();
+    const isUniform = (top: string, rule: unknown) => {
+      let matching = uniformCache.get(top);
+      if (!matching) {
+        matching = rulePatterns
+          .filter(pattern => pattern.nested && (pattern.first === top || pattern.first.includes('*')))
+          .map(pattern => pattern.rule);
+        uniformCache.set(top, matching);
+      }
+      return !matching.some(candidate => (candidate as unknown) !== rule);
+    };
     this.artifactRoots.clear();
     this.projectNames.clear();
     this.temporaryProjects.clear();
+    const projectInfoCache = new Map<string, { id: string; name: string; temporary: boolean }>();
     const projectIdsFor = (names: string[]) => [...new Set(names.map(workspace => {
-      const id = projectKey(workspace);
-      this.projectNames.set(id, path.win32.basename(workspace) || id);
-      // WorkBuddy creates timestamped workspaces for standalone conversations.
-      const normalized = workspace.replaceAll('\\', '/').replace(/\/+$/, '');
-      if (this.toolId === 'workbuddy' &&
-          /(?:^|\/)workbuddy(?: ai)?\/20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])-(?:[01]\d|2[0-3])-[0-5]\d-[0-5]\d$/i.test(normalized)) {
-        this.temporaryProjects.add(id);
+      let info = projectInfoCache.get(workspace);
+      if (!info) {
+        const id = projectKey(workspace);
+        // WorkBuddy creates timestamped workspaces for standalone conversations.
+        const normalized = this.toolId === 'workbuddy' ? workspace.replaceAll('\\', '/').replace(/\/+$/, '') : '';
+        const temporary = this.toolId === 'workbuddy' &&
+          /(?:^|\/)workbuddy(?: ai)?\/20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])-(?:[01]\d|2[0-3])-[0-5]\d-[0-5]\d$/i.test(normalized);
+        info = { id, name: path.win32.basename(workspace) || id, temporary };
+        projectInfoCache.set(workspace, info);
       }
-      return id;
+      this.projectNames.set(info.id, info.name);
+      if (info.temporary) this.temporaryProjects.add(info.id);
+      return info.id;
     }))];
     const privacy = this.options.privacy;
     const blocked = new Set<string>();
@@ -760,7 +778,7 @@ abstract class FileAdapter implements ToolAdapter {
       const subagentCache = new Map<string, boolean>();
       const locks = await readLocks(this.toolId, root);
       if (this.toolId === 'workbuddy') await collectArtifacts(root, extMeta, artifacts);
-      for await (const entry of walk(root, rules, needsArchive, root, partial)) {
+      for await (const entry of walk(root, rules, needsArchive, root, partial, isUniform)) {
         const { file, size, mtime, count, digest } = entry;
         const rel = path.relative(root, file).split(path.sep).join('/');
         const { riskTier, category } = classifyRelativePath(rel, rules);
@@ -865,9 +883,13 @@ abstract class FileAdapter implements ToolAdapter {
     }
     for (const [key,a] of artifacts) if (blocked.has(a.sessionId) || privacy?.denies(a.file)) artifacts.delete(key);
     for (const id of blocked) sessions.delete(id);
-    for (let i=items.length-1;i>=0;i--) if (blocked.has(items[i].sessionId ?? '')) {
-      registry.remove(items[i].itemId);
-      items.splice(i,1);
+    if (blocked.size) {
+      let write = 0;
+      for (const item of items) {
+        if (blocked.has(item.sessionId ?? '')) registry.remove(item.itemId);
+        else items[write++] = item;
+      }
+      items.length = write;
     }
     for await (const artifact of verifiedArtifacts(artifacts, toolRoots, this.options)) {
       const { file, sessionId, cwd, root, updatedAt, displayPath, sizeBytes, modifiedAt } = artifact;
@@ -931,7 +953,7 @@ async function* workspaceFiles(root: string, excluded: string[], partial: () => 
     const file = assertPathWithinAllowedRoots(path.join(dir, entry.name), [root]);
     if (excluded.some(target=>contains(target,file))) continue;
     if (entry.isDirectory()) {
-      if (!ignoredWorkspaceDirs.test(entry.name) && !excluded.some(target => contains(target, file))) {
+      if (!ignoredWorkspaceDirs.test(entry.name)) {
         yield* workspaceFiles(root, excluded, partial, file);
       }
     } else if (entry.isFile()) {
@@ -998,19 +1020,42 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     ...(options.ledger?.listProjects() ?? []).flatMap(row => row.archiveTargetDir ? [row.archiveTargetDir] : [])];
   const partialProjects = new Set<string>();
   const workbuddySessions = new Map(sessions.filter(s => s.toolId === 'workbuddy').map(s => [s.sessionId, s]));
+  let sessionsVersion = 0;
+  let indexedSessionsVersion = -1;
+  let sessionsByProject = new Map<string, SessionRecord[]>();
+  const sessionsForProjects = (projectIds: string[]) => {
+    if (indexedSessionsVersion !== sessionsVersion) {
+      sessionsByProject = new Map();
+      for (const session of sessions) {
+        for (const id of session.projectIds) {
+          const group = sessionsByProject.get(id);
+          if (group) group.push(session);
+          else sessionsByProject.set(id, [session]);
+        }
+      }
+      indexedSessionsVersion = sessionsVersion;
+    }
+    const matched = new Set<SessionRecord>();
+    for (const id of projectIds) for (const session of sessionsByProject.get(id) ?? []) matched.add(session);
+    return matched;
+  };
   // A project folder may be shared with live sessions. Re-read their native lock
   // stores on every check so a lock created after the preview still stops cleanup.
   const projectLocked = async (projectIds: string[]) => {
-    const ids = new Set(projectIds);
-    for (const session of sessions) {
-      if (!session.projectIds.some(id => ids.has(id))) continue;
+    const lockReaders = new Map<string, Awaited<ReturnType<typeof readLocks>>>();
+    for (const session of sessionsForProjects(projectIds)) {
       const root = toolRoots[session.toolId];
       if (!root) {
         if (session.locked) return true;
         continue;
       }
       try {
-        const locks = await readLocks(session.toolId, root);
+        const key = session.toolId + '\0' + root;
+        let locks = lockReaders.get(key);
+        if (!locks) {
+          locks = await readLocks(session.toolId, root);
+          lockReaders.set(key, locks);
+        }
         if (session.toolId === 'workbuddy'
           ? await locks('sessions', Date.now(), session.sessionId, 'state')
           : await locks('', Date.now(), session.sessionId, 'state')) return true;
@@ -1026,7 +1071,11 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
       root = assertSafeArchiveTargetDir(dirPath, options.allowedArchiveRoots ?? [dirPath]);
       if (excluded.some(target => contains(target, root))) continue;
       await rejectSymlinkOrJunction(root);
-      if ([...scanRoots].some(other => contains(root, other) || contains(other, root))) continue;
+      let overlaps = false;
+      for (const other of scanRoots) {
+        if (contains(root, other) || contains(other, root)) { overlaps = true; break; }
+      }
+      if (overlaps) continue;
     } catch { continue; } // A registered folder may have been removed or replaced by a link.
     scanRoots.add(root);
     const projectId = projectKey(root);
@@ -1039,7 +1088,10 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
         existing.projectIds = includeProject(existing.projectIds ?? [], projectId);
         existing.projectId = existing.projectIds[0];
         const session = existing.sessionId && workbuddySessions.get(existing.sessionId);
-        if (session) session.projectIds = includeProject(session.projectIds, projectId);
+        if (session) {
+          session.projectIds = includeProject(session.projectIds, projectId);
+          sessionsVersion++;
+        }
       } else {
         registry.register({
           toolId: 'workspace', path: file, displayPath: path.relative(root, file).split(path.sep).join('/'),
@@ -1088,6 +1140,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   if (overrides.size) {
     const remap = (ids: string[]) => [...new Set(ids.map(id => overrides.get(id) ?? id))];
     for (const session of sessions) session.projectIds = remap(session.projectIds);
+    sessionsVersion++;
     for (const item of items) {
       item.projectIds = remap(item.projectIds ?? []);
       item.projectId = item.projectIds[0];

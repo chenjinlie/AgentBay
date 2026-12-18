@@ -257,7 +257,23 @@ async function twoVersions(t:test.TestContext) {
 test('version retirement requires a one-use preview, preserves the original and latest, survives restart',async t=>{
   const {source,old,keep,review,plan,recycled,restart,api,first}=await twoVersions(t);
   assert.equal(recycled.length,0);
-  assert.deepEqual(await review(plan.token),{retired:1,unresolved:[]});
+  const retired=await review(plan.token);
+  assert.equal(retired.retired,1);
+  assert.deepEqual(retired.unresolved,[]);
+  // Moving a staged original into the same-volume recycle area does not free
+  // its logical byte size. The reported value is the measured volume delta,
+  // which can include unrelated filesystem activity on a shared test volume.
+  assert.equal(retired.diskUnknown,false);
+  assert.equal(retired.actualFreedBytes,retired.diskDelta.totalChange);
+  assert.equal(retired.diskDelta.unknown,false);
+  assert.equal(retired.diskDelta.knownChange,retired.actualFreedBytes);
+  assert.equal(retired.diskRecords.length,1);
+  assert.equal(retired.diskRecords[0].operation,'recycle');
+  assert.deepEqual(retired.diskRecords[0].paths,[portablePath(old)]);
+  assert.equal(retired.diskRecords[0].actualFreedBytes,retired.diskRecords[0].delta.totalChange);
+  assert.equal(retired.diskRecords[0].unknown,false);
+  assert.notEqual(retired.actualFreedBytes,Buffer.byteLength('file0'));
+  for(const volume of retired.diskDelta.volumes) assert.equal(volume.change,volume.after-volume.before);
   await review(plan.token,409);
   assert.deepEqual(recycled,[old]);
   assert.equal(await readFile(source,'utf8'),'new version');

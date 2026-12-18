@@ -66,6 +66,7 @@ function openSettings() {
 
 async function editPrivacy(policy) {
   policy ??= await request('privacy');
+  const firstRun=!policy.configured;
   const tools=box('details');
   const roots=new Map();
   const norm=p=>p.replaceAll('\\','/').replace(/\/+$/,'').toLowerCase();
@@ -82,7 +83,15 @@ async function editPrivacy(policy) {
   excluded.placeholder='每行一个绝对路径';
   excluded.setAttribute('aria-label','排除的文件或目录');
   excluded.value=policy.excluded.filter(p=>![...roots.keys()].some(r=>norm(r)===norm(p))).join('\n');
-  popup('扫描范围与排除',el('small','','勾选参与扫描的工具。工具内部索引可能交叉引用，排除内部任一路径将暂停该工具。'),
+  popup('扫描范围与排除',
+    ...(firstRun?[
+      el('strong','','首次使用 · 简明入门'),
+      el('small','','只选一种工具即可开始：初次使用建议先勾选一种工具的目录，取消其他工具目录。'),
+      el('small','','首次扫描只在本机读取所选范围并建立索引；整理默认保留原件，扫描后可重新设定（系统设置 → 扫描范围与排除）。'),
+      el('small','','保存范围、清理、归档等操作仍需你明确确认，不会绕过确认，也不会自动发送数据。')
+    ]:[]),
+    el('small','','勾选参与扫描的工具。工具内部索引可能交叉引用，排除内部任一路径将暂停该工具。'),
+    firstRun?el('small','','提示：只选一种工具也能开始，其他工具可稍后再加回。'):null,
     tools,el('strong','','排除的文件或目录'),excluded,
     el('small','','本地项目按路径排除。设置排除后，将隐藏无法核对来源的历史压缩记录、项目索引和受影响任务，保留原文件。'),
     button('保存范围并扫描',()=>run(async()=>{

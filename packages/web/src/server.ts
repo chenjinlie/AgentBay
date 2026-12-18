@@ -1,3 +1,6 @@
+import {choices,selectedVersion} from './versions.js';
+import {buildPacket} from './packet.js';
+import {diffText} from './textDiff.js';
 import { inspectVersions, reviewAge, versionStamp, type VersionProof } from './review.js';
 import { archiveTranscript, savedTranscript } from './transcriptArchive.js';
 import { prepareReview, reviewIndex } from './projectReview.js';
@@ -12,20 +15,21 @@ import { answerExcerpt, documentExcerpt } from './excerpts.js';
 import { registerAiSettings } from './aiSettings.js';
 import { suggest } from './model.js';
 import path from 'node:path';
-import { access, constants, statfs, lstat, open, opendir, readFile } from 'node:fs/promises';
+import { access, constants, statfs, lstat, open, opendir, readFile, readdir, mkdir, copyFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   classifyProjectOutput, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
-  applyRenames, generateHandoffCard, previewTemplateRenames,
+  applyRenames, generateHandoffCard, previewTemplateRenames, systemTrash,
   assertPathWithinAllowedRoots, rejectSymlinkOrJunction, isRedirectStub,
-  contains, projectKey, type ScanItem, type SessionRecord, type ToolId,
+  contains, projectKey, type ScanItem, type SessionRecord, type ToolId, type ArchiveManifestEntry,
 } from '@agentbay/core';
 import { createHash, randomBytes } from 'node:crypto';
 import Fastify from 'fastify';
 import { readPrivacy, savePrivacy, privacyPaths, ScopedLedger, loadToolRules, type PrivacyScope } from '@agentbay/core';
 import { cookieToken, createSecurityHook, matchesToken } from './securityMiddleware.js';
+import { measureVolumes, volumeDelta, type VolumeDelta, type VolumeSnapshot } from './diskUsage.js';
 
 interface ServerOptions {
   token?: string;
@@ -201,6 +205,8 @@ export function createServer(options: ServerOptions = {}) {
     reply.type('text/javascript; charset=utf-8').send(await asset('sessionCleanup.js')));
   app.get('/assets/archiveDialog.js', async (_req, reply) =>
     reply.type('text/javascript; charset=utf-8').send(await asset('archiveDialog.js')));
+  for (const name of ['projectTools.js','relocate.js']) app.get('/assets/'+name,async(_,reply)=>
+    reply.type('text/javascript; charset=utf-8').send(await asset(name)));
   app.get('/assets/app.js', async (_req, reply) =>
     reply.type('text/javascript; charset=utf-8').send(await asset('app.js')));
   app.get('/assets/styles.css', async (_req, reply) =>
@@ -223,6 +229,12 @@ export function createServer(options: ServerOptions = {}) {
   }
   let updating=false;
   const reading=new Set<object>();
+  // Only measured free-space changes are reported as reclaimed bytes. File sizes stay
+  // in the legacy trashedBytes/archived counters and are never substituted here.
+  let actualFreedBytes: number | null = 0;
+  type DiskRecord = { id: string; at: string; operation: string; paths: string[];
+    delta: VolumeDelta; actualFreedBytes: number | null; unknown: boolean };
+  const diskRecords: DiskRecord[] = [];
   app.addHook('preHandler',async (req,reply)=>{
     const route=req.routeOptions.url ?? '';
     if (!route.startsWith('/api/') || route==='/api/health' || route==='/api/privacy') return;
@@ -273,7 +285,7 @@ export function createServer(options: ServerOptions = {}) {
 
   function jobs() {
     return queue ??= new ArchiveQueue(getLedger(), {
-      blocked: () => busy || !currentScope(), trashFn: options.trashFn,
+      blocked: () => busy || !currentScope(), trashFn: measuredTrash,
       changed(item, state) {
         if (!snapshot) return;
         const current = snapshot.registry.getById(item.itemId) ?? snapshot.items.find(i => i.path === item.path);
@@ -323,6 +335,73 @@ export function createServer(options: ServerOptions = {}) {
     return ledger;
   }
 
+  function recordDisk(operation: string, paths: string[], before: VolumeSnapshot, after: VolumeSnapshot) {
+    const delta = volumeDelta(before, after);
+    const record: DiskRecord = { id: randomBytes(8).toString('hex'), at: new Date().toISOString(),
+      operation, paths: paths.map(portablePath), delta, actualFreedBytes: delta.totalChange, unknown: delta.unknown };
+    diskRecords.push(record);
+    if (diskRecords.length > 60) diskRecords.splice(0, diskRecords.length - 60);
+    if (delta.totalChange === null) actualFreedBytes = null;
+    else if (actualFreedBytes !== null) actualFreedBytes += delta.totalChange;
+    return record;
+  }
+
+  // ArchiveQueue retires versions and expires staged files on its own worker. Wrapping
+  // the trash callback captures those real disk changes without changing core code.
+  async function measuredTrash(paths: string[]) {
+    const before = await measureVolumes(paths);
+    try {
+      await (options.trashFn ?? systemTrash)(paths);
+    } finally {
+      const after = await measureVolumes(paths);
+      recordDisk('recycle', paths, before, after);
+    }
+  }
+
+  function aggregateDisk(records: DiskRecord[]): VolumeDelta {
+    if (!records.length) return { volumes: [], totalChange: null, knownChange: 0, unknown: true };
+    let unknown = false, knownChange = 0;
+    const volumes = new Map<string, { dev: string; label: string; before: number | null; after: number | null;
+      change: number | null; unknown: boolean }>();
+    for (const record of records) {
+      unknown ||= record.delta.unknown || record.delta.totalChange === null;
+      knownChange += record.delta.knownChange;
+      for (const volume of record.delta.volumes) {
+        const found = volumes.get(volume.dev);
+        if (!found) volumes.set(volume.dev, { ...volume });
+        else {
+          found.label = volume.label || found.label;
+          found.after = volume.after;
+          if (found.change === null || volume.change === null) { found.change = null; found.unknown = true; }
+          else found.change += volume.change;
+        }
+      }
+    }
+    for (const volume of volumes.values()) if (volume.change === null) unknown = true;
+    return { volumes: [...volumes.values()], totalChange: unknown ? null : knownChange, knownChange, unknown };
+  }
+
+  function diskResult(start: number) {
+    const records = diskRecords.slice(start);
+    const delta = aggregateDisk(records);
+    return { actualFreedBytes: delta.totalChange, diskUnknown: delta.unknown,
+      diskDelta: delta, diskRecords: records };
+  }
+
+  const samePath = (a: string, b: string) => process.platform === 'win32'
+    ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+  const insidePath = (root: string, file: string) => {
+    const relative = path.relative(root, file);
+    return !!relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+  };
+  const pathKey = (value: string) => process.platform === 'win32'
+    ? value.replaceAll('\\', '/').toLowerCase() : value.replaceAll('\\', '/');
+  function withOriginalTitles<T extends { toolId: string; sessionId: string }>(rows: T[]) {
+    const history = getLedger().titleHistory();
+    return rows.map(session => ({ ...session, originalTitles: [...(history.get(session.toolId + ':' + session.sessionId) ?? [])]
+      .filter(title => typeof title === 'string' && title.trim()).map(title => redact(title)) }));
+  }
+
   function scan() {
     pending = undefined;
     return scanAllTools({
@@ -348,7 +427,7 @@ export function createServer(options: ServerOptions = {}) {
   function overview() {
     return {
       projectCount: 0, reclaimableBytes: 0, pendingArchives: 0, unnamedSessions: 0,
-      ...snapshot?.overview, archivedCount: ledger?.countArchives() ?? 0, trashedBytes, actualFreedBytes: 0,
+      ...snapshot?.overview, archivedCount: ledger?.countArchives() ?? 0, trashedBytes, actualFreedBytes,
     };
   }
 
@@ -434,7 +513,7 @@ export function createServer(options: ServerOptions = {}) {
           archiveTargetDir: archiveTargetDir && portablePath(archiveTargetDir) })),
       unclaimed: items.filter(item => item.projectId === 'unclaimed'),
       items,
-      sessions: searchWorkspace({ ...snapshot, items: [] }, '').sessions,
+      sessions: withOriginalTitles(searchWorkspace({ ...snapshot, items: [] }, '').sessions),
     };
   }
 
@@ -467,7 +546,23 @@ export function createServer(options: ServerOptions = {}) {
   app.get<{ Querystring: { q?: string } }>('/api/search', async (req, reply) => {
     const q = req.query.q ?? '';
     if (typeof q !== 'string') return reply.code(400).send({ error: '搜索参数无效' });
-    return snapshot ? searchWorkspace(snapshot, q) : { items: [], sessions: [] };
+    if (!snapshot) return { items: [], sessions: [] };
+    const found = searchWorkspace(snapshot, q);
+    const sessions = withOriginalTitles(found.sessions);
+    const term = q.trim().toLowerCase();
+    if (!term) return { ...found, sessions };
+    // searchWorkspace runs in core and only knows current titles. Add sessions whose
+    // redacted historical title matches, then include files linked to those sessions.
+    const seen = new Set(sessions.map(sessionKey));
+    const extra = withOriginalTitles(searchWorkspace({ ...snapshot, items: [] }, '').sessions)
+      .filter(session => !seen.has(sessionKey(session)) &&
+        session.originalTitles.some(title => title.toLowerCase().includes(term)));
+    if (!extra.length) return { ...found, sessions };
+    const linked = new Set(extra.map(sessionKey));
+    const knownItems = new Set(found.items.map(item => item.itemId));
+    const extraItems = snapshot.items.filter(item => item.sessionId && linked.has(item.toolId + ':' + item.sessionId))
+      .map(displayItem).filter(item => !knownItems.has(item.itemId));
+    return { sessions: [...sessions, ...extra], items: [...found.items, ...extraItems] };
   });
 
   async function resolveItem(itemId: string) {
@@ -699,6 +794,55 @@ export function createServer(options: ServerOptions = {}) {
       !snapshot?.projects.some(p => p.archiveTargetDir && contains(p.archiveTargetDir, item.path));
   }
 
+  for (const op of ['versions','compare','handoff']) {
+    app.route<{Params:{projectId:string}}>({method:op==='versions'?'GET':'POST',url:'/api/projects/:projectId/'+op,handler:async(req,reply)=>{
+      const project=snapshot?.projects.find(p=>p.projectId===req.params.projectId);
+      if(!snapshot || busy || queue?.writing || !project || project.projectId==='unclaimed' || /个人空间|保险箱/.test(project.name))
+        return reply.code(409).send({error:'请先完成项目扫描并等待任务结束'});
+      const view=snapshot, pid=project.projectId;
+      const files=choices(view.items.filter(i=>isMaterial(i,pid) && i.projectIds?.length===1 && !i.isDirectoryGroup),
+        getLedger().listProjectArchives(pid));
+      if(op==='versions') return {files:[...files.values()].map(row=>row.meta)};
+      const body=req.body, compare=op==='compare';
+      const fields=['goal','constraints','summary','decisions','todos'];
+      if(!validBody(body,compare?['ids']:['ids','sessionIds',...fields]) || !stringList(body.ids) ||
+        new Set(body.ids).size!==body.ids.length || (compare?body.ids.length!==2:body.ids.length>100))
+        return reply.code(400).send({error:'请核对选择，比较需要两个版本，交接最多 100 份文件'});
+      const ids=compare?[]:body.sessionIds;
+      if(!stringList(ids)||ids.length>20||new Set(ids).size!==ids.length||(!ids.length&&!body.ids.length))
+        return reply.code(400).send({error:'请选择材料，最多 20 条对话'});
+      const notes:Record<string,string>={};
+      for(const k of fields){
+        const value=body[k]??'';
+        if(typeof value!=='string'||value.length>12000)return reply.code(400).send({error:'请缩短填写内容'});
+        notes[k]=value;
+      }
+      busy=true;
+      try{
+        const selected=[];
+        for(const id of body.ids){
+          const row=files.get(id);
+          if(!row || getScope().denies(row.file) || (!row.item && !safeTarget(path.dirname(row.file))) ||
+             (row.item && await view.registry.isLocked(row.item))) throw Error();
+          selected.push(await selectedVersion(row,view.allowedRoots,compare));
+        }
+        const index=indexSessions(view.sessions), chats=[];
+        for(const id of ids){
+          const s=index.get(id);
+          if(!s||sessionKey(s)!==id||s.isSubagent||s.toolId==='workspace'||s.projectIds.length!==1||s.projectIds[0]!==pid) throw Error();
+          const root=view.toolRoots[s.toolId];
+          if(!root || (s.toolId==='antigravity'&&getScope().overlaps(path.join(root,'brain',s.sessionId)))) throw Error();
+          const {text}=await readQuestions(s,view.items,root);
+          chats.push({id,title:s.canonicalTitle,excerpt:text.length>4000?text.slice(0,1200)+'\n…[中间省略]…\n'+text.slice(-2800):text});
+        }
+        if(!currentScope()||snapshot!==view) throw Error();
+        if(compare)return {lines:diffText(selected[0].text,selected[1].text)};
+        return buildPacket(project.name,notes,chats,selected.map(s=>s.meta));
+      }catch{return reply.code(409).send({error:compare?'请核对文件版本。仅支持 512 KiB 以内、行数适中的 UTF-8 文本及 Markdown，文件变化后请重新扫描。':'材料缺失、跨项目、已变化或不可读，请重新扫描并核对选择。'});}
+      finally{busy=false;}
+    }});
+  }
+
   const reviewing=new Set<string>();
   app.route<{ Params: { projectId: string } }>({method:['GET','POST'],url:'/api/projects/:projectId/review',handler: async (req, reply) => {
     if (!snapshot || busy) return reply.code(409).send({error:'请先完成扫描'});
@@ -731,7 +875,7 @@ export function createServer(options: ServerOptions = {}) {
     return { items, truncated: snapshot.partialProjects.has(projectId) };
   });
 
-  app.get('/api/archive-jobs', async () => ({ jobs: jobs().list() }));
+  app.get('/api/archive-jobs', async () => ({ jobs: jobs().list(), diskRecords, actualFreedBytes }));
   app.post<{ Params: { id: string; action: string } }>('/api/archive-jobs/:id/:action', async (req, reply) => {
     const { id, action } = req.params;
     if (!validBody(req.body, action === 'undo' ? ['itemId'] : []) ||
@@ -740,9 +884,10 @@ export function createServer(options: ServerOptions = {}) {
     }
     if (['resume','retry'].includes(action) && !snapshot) return reply.code(409).send({ error: '请先完成扫描' });
     if (busy && ['undo','retry','resume'].includes(action)) return reply.code(409).send({error:'请等待当前操作结束'});
+    const diskStart = diskRecords.length;
     const job = jobs().action(id, action, snapshot?.registry, req.body.itemId);
     if (!job) return reply.code(409).send({ error: '任务状态已变化，请刷新任务中心' });
-    return { job };
+    return diskRecords.length > diskStart ? { job, ...diskResult(diskStart) } : { job };
   });
 
   const jobRoutes = ['/api/archive-jobs', '/api/archive-preview'];
@@ -840,6 +985,7 @@ export function createServer(options: ServerOptions = {}) {
     let finishArchive!: (refreshed: boolean) => void;
     activeArchive = new Promise(resolve => { finishArchive = resolve; });
     let refreshed = false;
+    const diskStart = diskRecords.length;
     try {
       const result = await archiveItems({
         projectId: project.projectId, itemIds: body.itemIds, targetDir,
@@ -847,7 +993,7 @@ export function createServer(options: ServerOptions = {}) {
         trashSourceAfterVerify: body.trashSourceAfterVerify === true,
       }, snapshot.registry, ledger, {
         requireScannedVersion: true, projectRoot, allowedArchiveRoots: options.allowedArchiveRoots ?? [targetDir],
-        allowedRoots: snapshot.allowedRoots, trashFn: options.trashFn,
+        allowedRoots: snapshot.allowedRoots, trashFn: measuredTrash,
       });
       const { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
         trashedSourceCount, trashFailedCount, manifestPath, handoffNoticeText } = result;
@@ -856,9 +1002,10 @@ export function createServer(options: ServerOptions = {}) {
         snapshot = await scan().catch(() => undefined);
         refreshed = !!snapshot;
       }
+      const disk = body.trashSourceAfterVerify === true ? diskResult(diskStart) : undefined;
       return { refreshed, archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
         trashedSourceCount, trashFailedCount,
-        manifestPath: result.entries.length ? portablePath(manifestPath) : undefined, handoffNoticeText };
+        manifestPath: result.entries.length ? portablePath(manifestPath) : undefined, handoffNoticeText, ...(disk ?? {}) };
     } finally {
       activeArchive = undefined;
       finishArchive(refreshed);
@@ -878,7 +1025,7 @@ export function createServer(options: ServerOptions = {}) {
   app.get('/api/ledger', async () => {
     ledger ??= getLedger();
     return { entries: ledger.listLedgerEntries(50).map(({ status, opType, sha256, createdAt }) =>
-      ({ status, opType, sha256, createdAt })) };
+      ({ status, opType, sha256, createdAt })), diskRecords, actualFreedBytes };
   });
 
   app.post('/api/handoff', async (req, reply) => {
@@ -1224,6 +1371,7 @@ export function createServer(options: ServerOptions = {}) {
     const plan=versionPlan;
     versionPlan=undefined;
     busy=true;
+    const diskStart=diskRecords.length;
     try {
       const ledger=getLedger(), queue=jobs(), view=snapshot;
       if(body.confirm!==undefined) {
@@ -1244,7 +1392,7 @@ export function createServer(options: ServerOptions = {}) {
             unresolved.push(path.relative(target,remaining.old.archivedPath));
           break;
         }
-        return {retired,unresolved};
+        return {retired,unresolved,...diskResult(diskStart)};
       }
       await queue.reconcileVersions(project.projectId,target);
       const proofs:VersionProof[]=[];
@@ -1253,7 +1401,7 @@ export function createServer(options: ServerOptions = {}) {
           ? undefined : {queue,registry:view.registry,proofs});
       if(proofs.length) versionPlan={projectId:project.projectId,target,view,proofs,
         token:randomBytes(24).toString('hex'),expires:Date.now()+120000};
-      return {groups,token:versionPlan?.token};
+      return {groups,token:versionPlan?.token,...diskResult(diskStart)};
     } finally {busy=false;}
   });
 
@@ -1311,18 +1459,349 @@ export function createServer(options: ServerOptions = {}) {
     const {plan, verify} = pending;
     pending = undefined;
     busy = true;
+    const diskStart = diskRecords.length;
     try {
       const result = await executeTrashClean(plan, snapshot.registry, ledger, {
         verifyBeforeTrash: verify,
-        allowedRoots: snapshot.allowedRoots, trashFn: options.trashFn,
+        allowedRoots: snapshot.allowedRoots, trashFn: measuredTrash,
         allowConfirmItems: body.allowConfirmItems === true,
       });
       trashedBytes += result.trashedBytes;
       const removedItemIds = result.trashedCount ? removeSnapshotItems(result.trashedItemIds) : [];
-      return { ...result, removedItemIds };
+      return { ...result, ...diskResult(diskStart), removedItemIds };
     } finally {
       busy = false;
     }
+  });
+
+  type RelocationStatus = 'match' | 'copy' | 'missing' | 'conflict' | 'unknown';
+  type RelocationRow = { relative: string; status: RelocationStatus; reason?: string; size?: number };
+  type RelocationPlan = {
+    token: string; projectId: string; mode: 'copy' | 'locate'; from: string; to: string;
+    entries: ArchiveManifestEntry[]; digest: string; expires: number; targetAtPreview: string;
+    moveAtPreview: string | undefined; viewAtPreview: unknown;
+  };
+  let relocationPlan: RelocationPlan | undefined;
+
+  const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+  const errorCode = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
+  // The mapping changes archivedPath, so the receipt digests the immutable
+  // metadata of all project entries. It therefore still identifies the same
+  // archive contents after a move and detects added/removed history rows.
+  const digestEntries = (entries: ArchiveManifestEntry[]) => createHash('sha256')
+    .update(JSON.stringify(entries.map(({ archivedPath: _mapped, ...stable }) => stable))).digest('hex');
+  const insideArchive = (root: string, file: string) => {
+    const relative = path.relative(root, file);
+    return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+  };
+
+  // Both roots are normalized by core's archive-root guard. The source may be missing
+  // in locate mode (the whole point is to recover after a drive change); the destination
+  // must already be a real directory so no path is ever interpreted through a link.
+  async function relocationRoots(rawFrom: string, rawTo: string, needDestination: boolean) {
+    const allowedFor = (raw: string) => {
+      if (options.allowedArchiveRoots) return options.allowedArchiveRoots;
+      const localDrive = process.platform === 'win32' && /^[a-z]:[\\/]/i.test(raw) &&
+        path.parse(path.resolve(raw)).root.toLowerCase() !== path.parse(os.homedir()).root.toLowerCase();
+      return localDrive ? [raw] : undefined;
+    };
+    let from: string, to: string;
+    try {
+      from = assertSafeArchiveTargetDir(rawFrom, allowedFor(rawFrom));
+      to = assertSafeArchiveTargetDir(rawTo, allowedFor(rawTo));
+    } catch (error) { throw new Error('归档根目录不在允许范围或路径不安全：' + errorText(error)); }
+    if (samePath(from, to) || insidePath(from, to) || insidePath(to, from))
+      throw new Error('原归档根目录与新位置不能相同或互相包含');
+    const forbidden = /(?:^|[\\/])(?:\.agentbay-stage|\.git|\.ssh|\.aws|\.gnupg|node_modules|\$Recycle\.Bin|System Volume Information)(?:[\\/]|$)/i;
+    if (forbidden.test(from) || forbidden.test(to) || getScope().overlaps(from) || getScope().overlaps(to))
+      throw new Error('归档根目录位于敏感目录或隐私排除范围内');
+    let oldExists = false;
+    try {
+      const oldStat = await lstat(from);
+      await rejectSymlinkOrJunction(from);
+      if (!oldStat.isDirectory()) throw new Error('原归档位置不是目录');
+      oldExists = true;
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+    }
+    if (needDestination) {
+      try {
+        const newStat = await lstat(to);
+        await rejectSymlinkOrJunction(to);
+        if (!newStat.isDirectory()) throw new Error('新位置不是目录');
+      } catch (error) {
+        if (errorCode(error) === 'ENOENT') throw new Error('新归档目录不存在，请先创建空目录');
+        throw new Error('新归档位置不安全或不可用：' + errorText(error));
+      }
+    }
+    return { from, to, oldExists };
+  }
+
+  async function noLinkedParents(root: string, relative: string) {
+    const parts = relative.split(path.sep);
+    if (!parts.length || parts.some(part => !part || part === '.' || part === '..'))
+      throw new Error('归档清单包含不安全相对路径');
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      current = path.join(current, part);
+      try {
+        const info = await lstat(current);
+        if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('目标位置存在链接或非目录路径，已停止核对');
+      } catch (error) {
+        if (errorCode(error) === 'ENOENT') break;
+        throw error;
+      }
+    }
+  }
+
+  function rowsForEntries(entries: ArchiveManifestEntry[], from: string) {
+    return entries.map(entry => {
+      const relative = path.relative(from, entry.archivedPath);
+      if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep))
+        throw new Error('归档清单包含超出原根目录的路径');
+      return { entry, relative };
+    });
+  }
+
+  async function inspectRelocation(mode: 'copy' | 'locate', from: string, to: string,
+    pairs: { entry: ArchiveManifestEntry; relative: string }[]): Promise<RelocationRow[]> {
+    const rows: RelocationRow[] = [];
+    for (const { entry, relative } of pairs) {
+      const shown = relative.split(path.sep).join('/');
+      const oldFile = path.join(from, relative);
+      const newFile = path.join(to, relative);
+      try {
+        await noLinkedParents(to, relative);
+        if (mode === 'copy') {
+          await noLinkedParents(from, relative);
+          let source: { sha: string; bytes: number };
+          try {
+            const info = await lstat(oldFile);
+            if (info.isSymbolicLink() || !info.isFile()) {
+              rows.push({ relative: shown, status: 'conflict', reason: '旧库条目不是可校验的普通文件' });
+              continue;
+            }
+            source = await fingerprint(oldFile);
+          } catch (error) {
+            const code = errorCode(error);
+            if (code === 'ENOENT') rows.push({ relative: shown, status: 'missing', reason: '旧库文件不存在' });
+            else if (code === 'EACCES' || code === 'EPERM' || code === 'EBUSY') rows.push({ relative: shown, status: 'unknown', reason: '无法读取旧库文件：' + errorText(error) });
+            else rows.push({ relative: shown, status: 'conflict', reason: '旧库文件无法通过安全检查' });
+            continue;
+          }
+          if (source.sha !== entry.sha256) {
+            rows.push({ relative: shown, status: 'conflict', reason: '旧库文件校验和与清单不一致', size: source.bytes });
+            continue;
+          }
+          let destinationExists = false;
+          try {
+            await lstat(newFile);
+            destinationExists = true;
+          } catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
+          if (destinationExists) rows.push({ relative: shown, status: 'conflict', reason: '新位置已存在同名路径，不会覆盖', size: source.bytes });
+          else rows.push({ relative: shown, status: 'copy', size: source.bytes });
+        } else {
+          let info;
+          try { info = await lstat(newFile); }
+          catch (error) {
+            if (errorCode(error) === 'ENOENT') { rows.push({ relative: shown, status: 'missing', reason: '新位置缺少该条目' }); continue; }
+            rows.push({ relative: shown, status: 'unknown', reason: '无法读取新位置条目：' + errorText(error) });
+            continue;
+          }
+          if (info.isSymbolicLink() || !info.isFile()) {
+            rows.push({ relative: shown, status: 'conflict', reason: '新位置条目不是可校验的普通文件' });
+            continue;
+          }
+          let target: { sha: string; bytes: number };
+          try { target = await fingerprint(newFile); }
+          catch (error) {
+            rows.push({ relative: shown, status: 'unknown', reason: '无法读取或校验新位置文件：' + errorText(error) });
+            continue;
+          }
+          if (target.sha !== entry.sha256) rows.push({ relative: shown, status: 'conflict', reason: '新位置文件校验和与清单不一致', size: target.bytes });
+          else rows.push({ relative: shown, status: 'match', size: target.bytes });
+        }
+      } catch (error) {
+        // Path/link errors are not silently downgraded to "copyable".
+        rows.push({ relative: shown, status: 'conflict', reason: errorText(error) });
+      }
+    }
+    return rows;
+  }
+
+  function relocationStats(rows: RelocationRow[]) {
+    const stats: Record<RelocationStatus, number> = { match: 0, copy: 0, missing: 0, conflict: 0, unknown: 0 };
+    for (const row of rows) stats[row.status]++;
+    return stats;
+  }
+
+  function publicUndo(ledger: { lastMove(projectId: string): { from: string; to: string } | undefined }, projectId: string) {
+    const last = ledger.lastMove(projectId);
+    // The UI labels undo.from as the old root and undo.to as the new root. These are
+    // the original move directions; the rollback call reverses them internally.
+    return last ? { from: last.from, to: last.to } : null;
+  }
+
+  app.get<{ Params: { projectId: string } }>('/api/projects/:projectId/relocate', async (req, reply) => {
+    const ledger = getLedger();
+    if (!req.params.projectId || !ledger.getProject(req.params.projectId)) return reply.code(404).send({ error: '未找到项目' });
+    return { undo: publicUndo(ledger, req.params.projectId) };
+  });
+
+  app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/relocate', async (req, reply) => {
+    const projectId = req.params.projectId;
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!projectId || !body || typeof body !== 'object' || Array.isArray(body) || typeof body.action !== 'string')
+      return reply.code(400).send({ error: '重定位请求无效' });
+    const ledger = getLedger();
+    if (!ledger.getProject(projectId)) return reply.code(404).send({ error: '未找到项目' });
+    if (busy || queue?.writing) return reply.code(409).send({ error: '当前有写入任务，请完成后再核对归档重定位' });
+    busy = true;
+    try {
+      if (body.action === 'preview') {
+        if (!snapshot) return reply.code(409).send({ error: '请先完成项目扫描' });
+        if (!validBody(body, ['action', 'mode', 'from', 'to']) ||
+            (body.mode !== 'copy' && body.mode !== 'locate') ||
+            typeof body.from !== 'string' || typeof body.to !== 'string' || !body.from.trim() || !body.to.trim())
+          return reply.code(400).send({ error: '请选择复制或就地定位，并提供原位置与新位置' });
+        relocationPlan = undefined;
+        const mode = body.mode;
+        const roots = await relocationRoots(body.from, body.to, true);
+        if (!samePath(safeTarget(body.from) || '', roots.from) || !samePath(safeTarget(body.to) || '', roots.to))
+          return reply.code(409).send({ error: '新归档位置未通过范围检查，不能位于工具活动目录、受保护目录或其他不允许的位置' });
+        const project = ledger.getProject(projectId)!;
+        if (!project.archiveTargetDir) return reply.code(409).send({ error: '项目没有已登记的归档位置' });
+        if (!samePath(roots.from, project.archiveTargetDir))
+          return reply.code(409).send({ error: '原位置必须是项目当前登记的归档位置，请刷新后重试' });
+        const allEntries = ledger.listProjectArchives(projectId);
+        const entries = allEntries.filter(entry => insideArchive(roots.from, entry.archivedPath));
+        if (!entries.length) return reply.code(409).send({ error: '当前归档位置没有可重定位的已登记原件' });
+        const pairs = rowsForEntries(entries, roots.from);
+        const rows = await inspectRelocation(mode, roots.from, roots.to, pairs);
+        const stats = relocationStats(rows);
+        const canApply = stats.missing + stats.conflict + stats.unknown === 0 && rows.length > 0;
+        const plan: RelocationPlan = { token: randomBytes(24).toString('hex'), projectId, mode,
+          from: roots.from, to: roots.to, entries, digest: digestEntries(allEntries), expires: Date.now() + 300_000,
+          targetAtPreview: project.archiveTargetDir, moveAtPreview: JSON.stringify(ledger.lastMove(projectId) ?? null),
+          viewAtPreview: snapshot };
+        if (canApply) relocationPlan = plan;
+        return { mode, rows, stats, ...stats, summary: { total: rows.length, ...stats }, canApply,
+          ...(canApply ? { token: plan.token, expires: plan.expires } : {}),
+          note: '仅核对归档文件与映射，不修改 AI 工具目录；复制或撤销都不会删除旧文件。' };
+      }
+      if (body.action === 'apply') {
+        if (!validBody(body, ['action', 'token']) || typeof body.token !== 'string' || !body.token)
+          return reply.code(400).send({ error: '缺少一次性确认令牌' });
+        const plan = relocationPlan;
+        relocationPlan = undefined;
+        if (!plan || plan.projectId !== projectId || !/^[a-f0-9]{48}$/i.test(body.token) || body.token !== plan.token)
+          return reply.code(409).send({ error: '确认令牌无效或已使用，请重新核对' });
+        if (plan.expires <= Date.now()) return reply.code(409).send({ error: '确认已过期，请重新核对' });
+        const project = ledger.getProject(projectId)!;
+        if (snapshot !== plan.viewAtPreview || project.archiveTargetDir !== plan.targetAtPreview ||
+            JSON.stringify(ledger.lastMove(projectId) ?? null) !== plan.moveAtPreview)
+          return reply.code(409).send({ error: '归档状态已变化，请重新核对' });
+        const allCurrent = ledger.listProjectArchives(projectId);
+        const currentEntries = allCurrent.filter(entry => insideArchive(plan.from, entry.archivedPath));
+        if (JSON.stringify(currentEntries) !== JSON.stringify(plan.entries) || digestEntries(allCurrent) !== plan.digest)
+          return reply.code(409).send({ error: '归档台账已变化，请重新核对' });
+        const pairs = rowsForEntries(plan.entries, plan.from);
+        if (plan.mode === 'copy') {
+          if (!samePath(plan.from, project.archiveTargetDir)) return reply.code(409).send({ error: '原归档位置已变化，请重新核对' });
+          const check = await inspectRelocation('copy', plan.from, plan.to, pairs);
+          if (check.some(row => row.status !== 'copy'))
+            return reply.code(409).send({ error: '目标位置或旧库文件状态已变化，未写入任何文件，请重新核对', rows: check });
+          const required = check.reduce((sum, row) => sum + (row.size ?? 0), 0);
+          try {
+            const before = await measureVolumes([plan.to]);
+            const volume = before.volumes.find(item => !item.unknown && item.available !== null);
+            if (volume && typeof volume.available === 'number' && required > volume.available)
+              return reply.code(409).send({ error: `新位置所在卷可用空间不足：至少需要 ${required} 字节。尚未写入任何文件。` });
+          } catch { /* Space is a preflight optimization; copy itself still verifies every byte. */ }
+          let copied = 0;
+          try {
+            for (const { entry, relative } of pairs) {
+              const source = path.join(plan.from, relative), target = path.join(plan.to, relative);
+              const before = await fingerprint(source);
+              if (before.sha !== entry.sha256) throw new Error('复制前旧库文件校验和变化');
+              await mkdir(path.dirname(target), { recursive: true });
+              await copyFile(source, target, constants.COPYFILE_EXCL);
+              const after = await fingerprint(target);
+              if (after.sha !== entry.sha256 || after.bytes !== before.bytes) throw new Error('新文件写入后校验失败');
+              copied++;
+            }
+            // Re-read the ledger immediately before its transactional update. Copies
+            // remain on disk in every failure case so nothing is ever silently deleted.
+            const latestAll = ledger.listProjectArchives(projectId);
+            const latest = latestAll.filter(entry => insideArchive(plan.from, entry.archivedPath));
+            const latestProject = ledger.getProject(projectId)!;
+            if (JSON.stringify(latest) !== JSON.stringify(plan.entries) || latestProject.archiveTargetDir !== plan.from ||
+                JSON.stringify(ledger.lastMove(projectId) ?? null) !== plan.moveAtPreview ||
+                digestEntries(latestAll) !== plan.digest)
+              throw new Error('复制完成但归档台账或项目映射已变化');
+            ledger.moveArchive(projectId, plan.from, plan.to, plan.digest, false, latest);
+            snapshot = undefined; // Force a fresh scan so old paths never remain in the UI cache.
+            return { ok: true, mode: plan.mode, from: portablePath(plan.from), to: portablePath(plan.to),
+              copied, moved: latest.length, undo: publicUndo(ledger, projectId),
+              notice: '新位置文件已逐一校验，旧归档文件全部保留。请重新扫描。' };
+          } catch (error) {
+            return reply.code(500).send({ error: `重定位未完成：${errorText(error)}。已复制 ${copied} 项；旧文件与归档映射未删除或更改，新位置可能留有文件，请人工核对后重新预览。`,
+              copied, verified: copied, mapped: 0 });
+          }
+        } else {
+          const check = await inspectRelocation('locate', plan.from, plan.to, pairs);
+          if (check.some(row => row.status !== 'match'))
+            return reply.code(409).send({ error: '新位置文件已变化，未更新映射，请重新核对', rows: check });
+          try {
+            const latestAll = ledger.listProjectArchives(projectId);
+            const latest = latestAll.filter(entry => insideArchive(plan.from, entry.archivedPath));
+            const latestProject = ledger.getProject(projectId)!;
+            if (JSON.stringify(latest) !== JSON.stringify(plan.entries) || latestProject.archiveTargetDir !== plan.from ||
+                JSON.stringify(ledger.lastMove(projectId) ?? null) !== plan.moveAtPreview ||
+                digestEntries(latestAll) !== plan.digest)
+              return reply.code(409).send({ error: '归档台账已变化，未更新映射，请重新核对' });
+            ledger.moveArchive(projectId, plan.from, plan.to, plan.digest, false, plan.entries);
+          } catch (error) {
+            return reply.code(409).send({ error: '归档映射更新失败，台账已回滚，请人工核对：' + errorText(error), mapped: 0 });
+          }
+          snapshot = undefined;
+          return { ok: true, mode: plan.mode, from: portablePath(plan.from), to: portablePath(plan.to),
+            copied: 0, moved: plan.entries.length, undo: publicUndo(ledger, projectId) };
+        }
+      }
+      if (body.action === 'undo') {
+        if (!validBody(body, ['action'])) return reply.code(400).send({ error: '撤销请求无需额外参数' });
+        relocationPlan = undefined;
+        const last = ledger.lastMove(projectId);
+        if (!last) return reply.code(409).send({ error: '当前没有可撤销的重定位映射' });
+        const reversed = await relocationRoots(last.to, last.from, true);
+        if (!samePath(reversed.from, last.to) || !samePath(reversed.to, last.from))
+          return reply.code(409).send({ error: '撤销位置无效' });
+        let entries: ArchiveManifestEntry[];
+        try {
+          const allEntries = ledger.listProjectArchives(projectId);
+          entries = allEntries.filter(entry => insideArchive(last.to, entry.archivedPath));
+          if (digestEntries(allEntries) !== last.digest || !entries.length) throw new Error('当前归档清单与换盘记录不一致');
+          const pairs = rowsForEntries(entries, last.to);
+          const current = await inspectRelocation('locate', last.to, last.to, pairs);
+          if (current.some(row => row.status !== 'match')) throw new Error('当前归档位置的文件已变化');
+          // Mapped-back entries must already exist and match at the original root.
+          const restored = await inspectRelocation('locate', last.to, last.from, pairs);
+          if (restored.some(row => row.status !== 'match'))
+            throw new Error('原归档位置缺少匹配文件，不能安全恢复映射');
+          ledger.moveArchive(projectId, last.to, last.from, last.digest, true, entries);
+          snapshot = undefined;
+          return { ok: true, undo: publicUndo(ledger, projectId), restored: portablePath(last.from), retained: portablePath(last.to),
+            notice: '映射已恢复，新旧磁盘文件均未删除。' };
+        } catch (error) {
+          return reply.code(409).send({ error: '无法撤销映射：' + errorText(error) + '。未删除任何文件，请人工核对。' });
+        }
+      }
+      return reply.code(400).send({ error: '不支持的重定位动作' });
+    } catch (error) {
+      relocationPlan = undefined;
+      return reply.code(409).send({ error: '归档重定位核对失败：' + errorText(error) });
+    } finally { busy = false; }
   });
 
   return { app, token, getPort };

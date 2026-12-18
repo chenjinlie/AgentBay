@@ -434,6 +434,39 @@ test('project outputs use origin evidence and keep source, inputs and internal f
   assert.equal(classify('reports', { isDirectoryGroup: true }), 'excluded');
 });
 
+test('input attachments and project drafts stay review while explicit session outputs remain', async () => {
+  const { classifyProjectOutput } = await import('../dist/index.js');
+  const classify = (displayPath: string, overrides: Partial<import('../dist/index.js').ScanItem> = {}) =>
+    classifyProjectOutput({
+      itemId: 'sample', path: displayPath, displayPath, toolId: 'workbuddy', sessionId: 'demo',
+      sizeBytes: 1, riskTier: 'history', category: 'artifacts', locked: false, ...overrides,
+    }).kind;
+  const indexed = { isWorkspaceFile: true };
+  assert.equal(classify('deliverables/report.docx', indexed), 'output');
+  assert.equal(classify('generated_images/demo/example.png', { toolId: 'codex' }), 'output');
+  assert.equal(classify('plans/demo/plan.md', { toolId: 'codex' }), 'output');
+  assert.equal(classify('plans/demo/plan.md'), 'output');
+  assert.equal(classify('workspace/sessions/demo/report.md', { isWorkspaceFile: false }), 'output');
+  assert.equal(classify('brain/demo/report.md', { toolId: 'antigravity' }), 'output');
+  for (const rel of [
+    'attachments/demo/input.pdf', 'attachment/input.pdf', 'clipboard/image.png',
+    'uploads/report.pdf', 'input/spec.pdf', 'inbox/report.pdf', 'imports/demo/report.docx',
+    'workspace/sessions/demo/.user_uploaded/input.pdf', 'deliverables/input-final.pdf',
+  ]) {
+    assert.equal(classify(rel, indexed), 'review', rel);
+  }
+  for (const rel of [
+    'drafts/report.docx', 'draft/report.docx', 'wip/notes.md', 'scratch/plan.md',
+    'deliverables/report.draft.docx', 'deliverables/report_草稿.docx', 'deliverables/draft-plan.md',
+    'workspace/sessions/demo/scratch/notes.md', 'brain/demo/drafts/outline.md',
+  ]) {
+    assert.equal(classify(rel, rel.startsWith('brain/') ? { toolId: 'antigravity' } : indexed), 'review', rel);
+  }
+  assert.equal(classify('src/app.ts', indexed), 'source');
+  assert.equal(classify('attachments/config.json', indexed), 'review');
+  assert.equal(classify('logs/report.md', indexed), 'excluded');
+});
+
 test('only WorkBuddy timestamp workspaces are temporary; explicit project choices win', async t => {
   const { db, scan, ledger } = await fixture(t);
   db('wb/workbuddy.db', `

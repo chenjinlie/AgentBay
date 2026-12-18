@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createServer, openInvocation } from '../dist/server.js';
+import { portablePath } from '@agentbay/core';
 
 const host = '127.0.0.1:4318';
 const token = 'test-token';
@@ -306,7 +307,19 @@ test('authenticated scan, search, preview and cleanup use server-side IDs', asyn
   assert.equal(result.skippedCount, 2);
   assert.equal((await app.inject({ url: '/api/overview', headers })).json().trashedBytes, 5);
   assert.equal(result.trashedBytes, 5);
-  assert.equal(result.actualFreedBytes, 0);
+  assert.equal(result.diskUnknown, false);
+  assert.equal(result.diskDelta.totalChange, result.actualFreedBytes);
+  assert.equal(result.diskDelta.unknown, false);
+  assert.equal(result.diskDelta.knownChange, result.actualFreedBytes);
+  assert.equal(result.diskRecords.length, 1);
+  assert.equal(result.diskRecords[0].operation, 'recycle');
+  assert.deepEqual(result.diskRecords[0].paths, [portablePath(source)]);
+  assert.equal(result.diskRecords[0].actualFreedBytes, result.actualFreedBytes);
+  assert.notEqual(result.actualFreedBytes, result.trashedBytes);
+  for (const volume of result.diskDelta.volumes) {
+    assert.equal(volume.unknown, false);
+    assert.equal(volume.change, volume.after - volume.before);
+  }
   assert.deepEqual(result.removedItemIds, [items[0].itemId]);
   const afterSearch = await app.inject({ url: '/api/search?q=preview', headers });
   assert.equal(afterSearch.statusCode, 200);

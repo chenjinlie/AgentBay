@@ -45,6 +45,42 @@ function bytes(n) {
   while (n >= 1024 && unit < 4) { n /= 1024; unit++; }
   return Number(n.toFixed(1)) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][unit];
 }
+const RELEASE_UNKNOWN = '无法确认实际释放量';
+const hasDiskResult = result => !!result &&
+  (Object.prototype.hasOwnProperty.call(result, 'diskUnknown') ||
+    Object.prototype.hasOwnProperty.call(result, 'diskDelta'));
+function releaseText(value, unknown = false) {
+  return unknown || typeof value !== 'number' || !Number.isFinite(value) ? RELEASE_UNKNOWN :
+    (value > 0 ? '+' : value < 0 ? '-' : '') + bytes(Math.abs(value));
+}
+function diskVolumeText(volume) {
+  const name = volume.label || volume.dev || '未知卷';
+  const before = typeof volume.before === 'number' ? bytes(volume.before) : '未知';
+  const after = typeof volume.after === 'number' ? bytes(volume.after) : '未知';
+  return name + '：' + before + ' → ' + after + '（可用空间变化 ' +
+    releaseText(volume.change, volume.unknown || volume.change === null) + '）';
+}
+function diskResultNodes(result) {
+  if (!hasDiskResult(result)) return [];
+  const unknown = !!result.diskUnknown || result.actualFreedBytes === null || result.actualFreedBytes === undefined;
+  const nodes = [span('卷可用空间实测变化：' + releaseText(result.actualFreedBytes, unknown),
+    unknown ? 'orange' : 'green')];
+  if (unknown) nodes.push(el('small', '', '部分卷无法测量或前后快照不可比，' + RELEASE_UNKNOWN + '；请以系统磁盘工具为准。'));
+  return nodes;
+}
+const diskOperations = { recycle: '回收', clean: '清理', cache: '缓存清理', staging: '暂存清理' };
+function diskRecordNode(record) {
+  const delta = record.delta || {};
+  const unknown = !!record.unknown || !!delta.unknown || record.actualFreedBytes === null;
+  const label = diskOperations[record.operation] || (record.operation ? '回收：' + record.operation : '回收');
+  const volumes = Array.isArray(delta.volumes) ? delta.volumes : [];
+  return box('detail',
+    el('strong', '', label + ' · 可用空间变化 ' + releaseText(record.actualFreedBytes, unknown)),
+    el('small', '', new Date(record.at).toLocaleString()),
+    el('small', '', volumes.length ? volumes.map(diskVolumeText).join('；') :
+      (unknown ? RELEASE_UNKNOWN : '未取得卷级明细，整体变化 ' + releaseText(record.actualFreedBytes))),
+    record.paths?.length ? el('small', 'clip', record.paths.join('、')) : null);
+}
 
 function el(tag, cls = '', ...children) {
   const node = document.createElement(tag);
@@ -348,6 +384,11 @@ function render() {
     const controls = conversationActions(related, project);
     if (project.archiveTargetDir && project.projectId !== 'unclaimed')
       controls.append(button('核对归档版本', () => run(() => versionView(project), '正在核对原件和归档内容…')));
+    if (project.projectId !== 'unclaimed') {
+      if (typeof projectTools === 'function') controls.append(projectTools(project, related));
+      if (typeof relocateProject === 'function')
+        controls.append(button('重定位归档库', () => relocateProject(project)));
+    }
     $('actions').append(settings(project), controls);
   }
   renderContent(items);
@@ -613,16 +654,23 @@ function openPreview(i) {
 
 function applyCleanResult(r) {
   const gone = new Set(r.removedItemIds || []);
+  if (hasDiskResult(r)) {
+    const known = data.overview.actualFreedBytes;
+    if (r.diskUnknown || r.actualFreedBytes === null || r.actualFreedBytes === undefined)
+      data.overview.actualFreedBytes = null;
+    else if (typeof known === 'number') data.overview.actualFreedBytes = known + r.actualFreedBytes;
+  }
   modal.close();
   drawer.close();
   viewer.close();
   selected.clear();
   $('batch').hidden = true;
-  if (!gone.size) return;
-  data.items = data.items.filter(i => !gone.has(i.itemId));
-  data.overview.trashedBytes = (data.overview.trashedBytes || 0) + (r.trashedBytes || 0);
-  indexData(data);
-  render();
+  if (gone.size) {
+    data.items = data.items.filter(i => !gone.has(i.itemId));
+    data.overview.trashedBytes = (data.overview.trashedBytes || 0) + (r.trashedBytes || 0);
+    indexData(data);
+  }
+  if (gone.size || hasDiskResult(r)) render();
 }
 function applyRenameResult(result, close=true) {
   if (close) modal.close();
@@ -668,11 +716,19 @@ function trash(items, keeper) {
       box('line end', button('取消', () => modal.close()), button('确认回收 '+count(accepted)+' 份文件', () => run(async () => {
         if (accepted.some(i => !safe(i)) && !window.confirm('再次确认回收已核验的原件？原工具可能无法继续访问。')) return;
         const r = await request('clean', { planId: plan.planId, allowConfirmItems });
+        const released = hasDiskResult(r) ? releaseText(r.actualFreedBytes, r.diskUnknown) : RELEASE_UNKNOWN;
         notice('已移入回收站 ' + r.trashedCount + ' 项 · 跳过 ' + r.skippedCount + ' 项 · 失败 ' + r.failedCount + ' 项' +
+          ' · 卷可用空间实测变化：' + released +
           (r.failedCount ? '。请重新扫描并核对回收站后再操作。' : ''));
         applyCleanResult(r);
-        if (r.errors.length) popup('清理结果 · 请核对',el('small','','已回收 '+r.trashedCount+' · 未处理 '+r.skippedCount+' · 失败 '+r.failedCount),
-          box('details',...r.errors.map(msg=>{const [id,...rest]=msg.split(' ');return box('detail',byId.get(id)?.displayPath||id,' · '+rest.join(' '));})));
+        const resultBody = [el('small', '', '已回收 ' + r.trashedCount + ' · 未处理 ' + r.skippedCount + ' · 失败 ' + r.failedCount)];
+        if (hasDiskResult(r)) resultBody.push(...diskResultNodes(r));
+        if (r.diskRecords?.length) resultBody.push(box('details',
+          el('summary', '', '本次卷空间实测明细 · ' + r.diskRecords.length + ' 次回收'),
+          ...r.diskRecords.map(diskRecordNode)));
+        if (r.errors.length) resultBody.push(box('details', el('summary', '', '未处理项与错误'),
+          ...r.errors.map(msg=>{const [id,...rest]=msg.split(' ');return box('detail',byId.get(id)?.displayPath||id,' · '+rest.join(' '));})));
+        popup(r.errors.length ? '清理结果 · 请核对' : '清理结果', ...resultBody);
       }, '正在移入回收站…'), 'danger', !accepted.length)));
   }, '正在核对文件…');
 }
@@ -817,7 +873,10 @@ function cleanup() {
     el('small', '', count(garbage) + ' 个文件 · ' + bytes(size(garbage)))),
     button('预览所选缓存', () => {const batch=garbage.filter(i=>selected.has(i));if(batch.length)trash(batch);else notice('请先展开工具类别并勾选缓存');}, 'primary', !garbage.length)),
     box('line metrics', metric('已归档文档', o.archivedCount + ' 份'), metric('本次已移入回收站', bytes(o.trashedBytes)),
-      metric('实际释放空间', '未测量')), el('small', '', '清空系统回收站后才会释放空间。')));
+      metric('累计实测卷可用空间变化',
+        releaseText(o.actualFreedBytes))),
+    el('small', '', '卷可用空间变化在真实回收前后测量，不等同于文件大小；移入系统回收站通常需清空回收站后才释放空间。' +
+      (typeof o.actualFreedBytes === 'number' ? '' : ' 当前' + RELEASE_UNKNOWN + '，请以系统磁盘工具为准。'))));
   const cards = box('cards');
   function section(name, list) {
     const rows = el('details');
@@ -1266,7 +1325,9 @@ function handoff(s) {
 }
 
 async function records() {
-  const { projectIds } = await request('archives');
+  const [archiveList, history] = await Promise.all([request('archives'), request('ledger')]);
+  const { projectIds } = archiveList;
+  const diskRecords = Array.isArray(history.diskRecords) ? history.diskRecords : [];
   const picker = select([['','最近操作'], ...projectIds.map(id =>
     [id, projects.get(id)?.name || id])], '', '选择历史记录');
   const details = box('details');
@@ -1274,10 +1335,17 @@ async function records() {
   const statuses = { completed:'已完成', skipped:'已跳过', pending:'待完成', failed:'失败' };
   async function load() {
     const rows = picker.value ? (await request('archives?projectId=' + encodeURIComponent(picker.value))).archives.reverse()
-      : (await request('ledger')).entries;
-    details.replaceChildren(...rows.map(r => box('detail', r.archivedPath || ops[r.opType] + ' · ' + statuses[r.status],
-      el('small', '', new Date(r.archivedAt || r.createdAt).toLocaleString()))));
-    if (!rows.length) details.append('暂无记录');
+      : (history.entries || []);
+    const nodes = rows.map(r => box('detail', r.archivedPath || ops[r.opType] + ' · ' + statuses[r.status],
+      el('small', '', new Date(r.archivedAt || r.createdAt).toLocaleString())));
+    if (!rows.length && !diskRecords.length) nodes.push('暂无记录');
+    if (diskRecords.length) {
+      nodes.push(el('strong', '', '存储回收 · 实测卷可用空间变化'));
+      nodes.push(el('small', '', '当前服务累计实测变化：' +
+        releaseText(history.actualFreedBytes, typeof history.actualFreedBytes !== 'number')));
+      nodes.push(...diskRecords.slice(0, 12).map(diskRecordNode));
+    }
+    details.replaceChildren(...nodes);
   }
   picker.onchange = () => run(load);
   await load();
@@ -1293,7 +1361,7 @@ const fileStates = { ...jobStates, pending: '待处理', copied: '已复制', st
   skipped: '已跳过', retired: '旧版已回收', retiring: '旧版待复核', expired: '暂存已到期', unconfirmed: '回收待核对' };
 const activeJob = job => ['queued', 'running', 'undoing'].includes(job.status);
 const jobs = new Map(), jobChanges = new Map(), originalStates = new Map();
-let pollTimer, pollGeneration = 0;
+let pollTimer, pollGeneration = 0, recentDiskRecords = [];
 const jobActions = new Set();
 
 function scheduleJobs(ms) {
@@ -1495,13 +1563,28 @@ function jobCard(job) {
   return card;
 }
 
+function rememberDiskRecords(records) {
+  if (!Array.isArray(records) || !records.length) return;
+  const fresh = new Set(records.map(record => record.id).filter(Boolean));
+  recentDiskRecords = [...records, ...recentDiskRecords.filter(record => !fresh.has(record.id))].slice(0, 60);
+}
+function appendDiskHistory(list) {
+  if (!recentDiskRecords.length) return;
+  const panel = el('section', 'details disk-history');
+  panel.dataset.diskHistory = '1';
+  panel.append(el('strong', '', '最近回收 · 实测卷可用空间变化'));
+  const latest = [...recentDiskRecords].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 8);
+  for (const record of latest) panel.append(diskRecordNode(record));
+  list.append(panel);
+}
 function renderJobs() {
   if (!center.open) return;
   const list = $('jobList');
+  for (const child of [...list.children]) if (child.dataset.diskHistory) child.remove();
   const previous = new Map([...list.children].map(card => [card.dataset.id, card]));
   const ordered = [...jobs.values()].filter(job => AgentBayLogic.matchesJob(job, $('jobFilter').value)).sort((a, b) =>
     Number(activeJob(b)) - Number(activeJob(a)) || Date.parse(b.createdAt) - Date.parse(a.createdAt));
-  if (!ordered.length) { list.replaceChildren(empty('暂无归档任务')); return; }
+  if (!ordered.length) { list.replaceChildren(empty('暂无归档任务')); appendDiskHistory(list); return; }
   for (const [index, job] of ordered.entries()) {
     const prev = previous.get(job.id);
     const version = [job.updatedAt, job.processed, job.status, job.canUndo, jobActions.has(job.id)].join('/');
@@ -1523,6 +1606,7 @@ function renderJobs() {
   }
   const visible = new Set(ordered.map(job => job.id));
   for (const [id, card] of previous) if (!visible.has(id)) card.remove();
+  appendDiskHistory(list);
 }
 
 async function changeJob(job, action, file) {
@@ -1537,6 +1621,12 @@ async function changeJob(job, action, file) {
     const result = await request('archive-jobs/' + encodeURIComponent(job.id) + '/' + action, file ? { itemId: file.itemId } : {});
     pollGeneration++;
     acceptJob(result.job);
+    if (result.diskRecords?.length) {
+      rememberDiskRecords(result.diskRecords);
+      const unknown = !!result.diskUnknown || typeof result.actualFreedBytes !== 'number';
+      notice('本次回收 · 卷可用空间实测变化：' + releaseText(result.actualFreedBytes, unknown) +
+        (unknown ? '。' + RELEASE_UNKNOWN + '，请以系统磁盘工具为准。' : '。'));
+    }
     updateJobCount();
   } catch (error) { $('jobError').textContent = error.message; }
   finally {
@@ -1567,6 +1657,9 @@ async function refreshJobs() {
     const current = new Set(result.jobs.map(job => job.id));
     for (const id of jobs.keys()) if (!current.has(id)) jobs.delete(id);
     for (const job of result.jobs) acceptJob(job);
+    rememberDiskRecords(result.diskRecords);
+    if (data?.overview && (typeof result.actualFreedBytes === 'number' || result.actualFreedBytes === null))
+      data.overview.actualFreedBytes = result.actualFreedBytes;
     updateJobCount();
     applyJobChanges();
     renderJobs();
