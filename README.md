@@ -44,8 +44,10 @@ AgentBay 根据对话记录里的工作目录归集项目，再结合工具记�
 ### 换硬盘或清理空间
 
 - **归档库换盘时**，在项目里点「重定位归档库」。旧库还在时，可以复制到新空目录并保留旧库。如果已经手动搬好，选择重定位，填写原路径和新路径。点「核对文件」，确认无误后再应用。如果只修改项目的归档位置，已有归档不会随之搬走。
-- **想切回旧库时**，如果旧位置的文件仍在且通过核验，可以点「撤销映射」，让 AgentBay 重新指向旧位置。两边的文件都会保留。换盘只涉及已登记的归档文件，原助手的工作目录保持不变。
+- **想切回旧库时**，如果旧位置的文件仍在且通过核验，可以点「撤销映射」，让 AgentBay 重新指向旧位置。两边的文件都会保留。换盘包括已登记的项目文件、可核验的问答 Markdown 和归档清单。自行放入的其他文件不会复制，原助手的工作目录保持不变。
 - **清理空间前**，在「存储管理」查看大文件、重复文件、缓存和日志，先预览再确认。移入回收站的文件仍可能占用空间。「累计实测卷可用空间变化」汇总本次服务运行期间各次操作前后的磁盘可用空间差值。其他程序同时写入文件时，数值也可能为负。测量失败时会显示无法确认。
+
+换盘前请保留旧库，尤其是旧版本生成的封档。如果已经手动搬走旧库，早期没有登记的问答只能核验新位置现有的文件，无法推断搬运时是否有遗漏。复制中断后，请保留已写入的文件，另选空目录重试。
 
 ### 数据与隐私
 
@@ -65,9 +67,9 @@ npm run build
 npm run dev:web
 ```
 
-Web 服务仅监听本机回环地址，默认端口为 4318。在另一个终端运行 `npm run start:mcp` 可启动 stdio MCP 服务，用于列出归档、按项目查找文件，或从明确授权的目录重建本地索引。重建操作会写入索引。
+Web 服务仅监听本机回环地址，默认端口为 4318。在另一个终端运行 `npm run start:mcp` 可启动 stdio MCP 服务，用于列出归档、按项目查找文件，或从明确授权的目录重建本地索引。重建操作会写入索引。按类型归档时，请逐个指定含有 `.agentbay/manifest.json` 的分类目录。文件缺失或内容校验不通过时，本次重建不会写入任何条目。
 
-[一期范围](docs/phase-1.md) · [架构](docs/architecture.md) · [扫描规则](rules/) · [贡献指南](CONTRIBUTING.md)
+[一期范围](docs/phase-1.md) · [更新记录](CHANGELOG.md) · [P0 验收记录](docs/p0-validation.md) · [架构](docs/architecture.md) · [扫描规则](rules/) · [贡献指南](CONTRIBUTING.md)
 
 ---
 
@@ -110,9 +112,11 @@ For several projects, click **开始整理** on the dashboard. Select the title 
 
 ### Move archives and manage disk space
 
-- **重定位归档库** copies registered files to an empty folder while keeping the old archive, or verifies files you have already moved. Review the checks before applying. Changing the default destination alone affects future writes.
+- **重定位归档库** can copy registered files and verified Markdown transcripts to an empty folder and rebuild the manifests while keeping the old archive. If you have already moved the files, use the same tool to verify their new location. Review the checks before applying. Changing the default destination alone affects future writes.
 - **撤销映射** points AgentBay back to the original folder if the old files still pass verification. Both copies remain on disk. The assistants’ working directories stay in place.
 - **存储管理** lets you review large files, duplicates, caches and logs before confirming cleanup. Files in the Recycle Bin may still occupy space. The cumulative figure sums measured changes in free space during the current server session. Other applications can make the total negative. Unavailable measurements are marked as unknown.
+
+Keep the original archive until you have verified the new one. Files you added manually are outside the copy scope. If an older archive is already offline, AgentBay cannot identify missing transcripts that were never registered. After an interrupted copy, retry with an empty folder.
 
 ### Privacy and safety
 
@@ -132,6 +136,6 @@ npm run build
 npm run dev:web
 ```
 
-The web server listens on loopback only, on port 4318 by default. Run `npm run start:mcp` in a separate terminal for stdio MCP. Use `list_project_archives` to list entries, `lookup_archived_file` to find files and `rebuild_archive_index` to write a local index from explicitly authorized folders.
+The web server listens on loopback only, on port 4318 by default. Run `npm run start:mcp` in a separate terminal for stdio MCP. Use `list_project_archives` to list entries, `lookup_archived_file` to find files and `rebuild_archive_index` to write a local index from explicitly authorized folders. For categorized archives, list each folder containing `.agentbay/manifest.json`. Missing files or checksum mismatches stop the rebuild before any entries are written.
 
 [Phase 1 scope](docs/phase-1.md) · [Architecture](docs/architecture.md) · [Scan rules](rules/) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)

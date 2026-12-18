@@ -50,7 +50,7 @@ export async function savedTranscript(session: SessionRecord, target: string) {
 }
 
 export async function archiveTranscript(session: SessionRecord, items: ScanItem[], root: string, target: string,
-  checkOnly = false, project = session.projectIds.join(', ')) {
+  checkOnly = false, project = session.projectIds.join(', '), recordCopy?: (relative:string, sha256:string)=>void) {
   if (session.locked || !['antigravity','codex','workbuddy'].includes(session.toolId)) throw Error();
   const record = await readQuestions(session,items,root);
   const verifySource = async () => {
@@ -94,7 +94,10 @@ export async function archiveTranscript(session: SessionRecord, items: ScanItem[
     throw Error('消息数量减少，请核查源文件');
   if (checkOnly || old === next) {
     await verifySource();
-    if (old === next) return 'unchanged';
+    if (old === next) {
+      if (!checkOnly) recordCopy?.(path.relative(target,prior!),sha(next));
+      return 'unchanged';
+    }
     return old === undefined ? 'missing' : 'outdated';
   }
   const temp = path.join(dir,randomUUID()+'.tmp');
@@ -120,7 +123,6 @@ export async function archiveTranscript(session: SessionRecord, items: ScanItem[
     if (await current(file,key)!==next) throw Error();
     await verifySource();
     if (backup && await current(backup,key)===old) await unlink(backup);
-    return old === undefined ? 'created' : 'updated';
   } catch (e) {
     if (published && await current(file,key)===next) await unlink(file);
     if (moved && backup && prior && await current(backup,key)===old) {
@@ -131,4 +133,6 @@ export async function archiveTranscript(session: SessionRecord, items: ScanItem[
   } finally {
     await unlink(temp).catch(e=>{ if(e.code!=='ENOENT') throw e; });
   }
+  recordCopy?.(path.relative(target,file),sha(next));
+  return old === undefined ? 'created' : 'updated';
 }

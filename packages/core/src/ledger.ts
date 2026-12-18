@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, openSync, closeSync, fstatSync, readSync, lstatSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -29,6 +30,26 @@ function aliasFromRow(row: Record<string, unknown>): SessionAliasRecord {
   };
 }
 
+// Rebuilding an index must not turn a missing or altered copy into a trusted archive.
+function verifyArchivedFile(entry: ArchiveManifestEntry, buffer: Buffer) {
+  const file = entry.archivedPath;
+  const before = lstatSync(file, {bigint:true});
+  if (!before.isFile() || before.nlink !== 1n) throw Error('归档文件不是独立的普通文件');
+  const identity = (s: typeof before) => [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,s.nlink].join(':');
+  const fd = openSync(file,'r');
+  try {
+    if (identity(before) !== identity(fstatSync(fd,{bigint:true}))) throw Error('归档文件已变化');
+    const hash = createHash('sha256');
+    for (;;) {
+      const n = readSync(fd,buffer,0,buffer.length,null);
+      if (!n) break;
+      hash.update(buffer.subarray(0,n));
+    }
+    if (identity(before) !== identity(lstatSync(file,{bigint:true})) ||
+        hash.digest('hex') !== entry.sha256.toLowerCase()) throw Error('归档文件校验失败，未重建索引');
+  } finally { closeSync(fd); }
+}
+
 export class AgentBayLedger {
   private readonly db: DatabaseSync;
 
@@ -36,6 +57,9 @@ export class AgentBayLedger {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS transcript_receipts (
+        project TEXT, root TEXT, session TEXT, relative TEXT, sha TEXT,
+        PRIMARY KEY(project,root,session));
       CREATE TABLE IF NOT EXISTS archive_moves (id INTEGER PRIMARY KEY, project TEXT, data TEXT, undone INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS archive_roots (dir TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS workspace_review (id INTEGER PRIMARY KEY, checkpoint TEXT NOT NULL);
@@ -194,6 +218,14 @@ export class AgentBayLedger {
     return history;
   }
 
+  recordTranscript(project:string,root:string,session:string,relative:string,sha:string) {
+    this.db.prepare('INSERT OR REPLACE INTO transcript_receipts VALUES (?,?,?,?,?)').run(project,root,session,relative,sha);
+  }
+
+  transcriptReceipts(project:string,root:string) {
+    return this.db.prepare('SELECT relative,sha FROM transcript_receipts WHERE project=? AND root=?').all(project,root);
+  }
+
   lastMove(projectId: string): {from:string;to:string;digest:string;previous:string} | undefined {
     const row=this.db.prepare('SELECT data FROM archive_moves WHERE project=? AND undone=0 ORDER BY id DESC LIMIT 1').get(projectId);
     return row && JSON.parse(String(row.data));
@@ -236,6 +268,8 @@ export class AgentBayLedger {
         }
       }
       for(const dir of [from,to]) this.db.prepare('INSERT OR IGNORE INTO archive_roots VALUES (?)').run(dir);
+      this.db.prepare(`INSERT OR REPLACE INTO transcript_receipts(project,root,session,relative,sha)
+        SELECT project,?,session,relative,sha FROM transcript_receipts WHERE project=? AND root=?`).run(to,projectId,from);
       if (previous===from) this.upsertProject({...project,archiveTargetDir:to});
       if (undo) this.db.prepare('UPDATE archive_moves SET undone=1 WHERE id=(SELECT max(id) FROM archive_moves WHERE project=? AND undone=0)').run(projectId);
       else this.db.prepare('INSERT INTO archive_moves(project,data) VALUES (?,?)').run(projectId,JSON.stringify({from,to,digest,previous}));
@@ -354,7 +388,11 @@ export class AgentBayLedger {
   }
 
   rebuildArchiveIndexFromManifests(manifestDirs: string[]): number {
-    const manifests = manifestDirs.map(dir => readArchiveManifest(dir, true));
+    const manifests = [...new Set(manifestDirs)].map(dir => readArchiveManifest(dir, true));
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    for (const manifest of manifests) {
+      for (const entry of manifest?.entries ?? []) verifyArchivedFile(entry, buffer);
+    }
     let inserted = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {

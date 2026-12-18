@@ -25,7 +25,7 @@ function relocateProject(project) {
     ['locate', '手动移走后重定位 · 核对旧根与新根映射'],
   ], currentRoot ? 'copy' : 'locate', '重定位方式');
   const modeHint = el('small', '');
-  const from = field('旧根目录（默认当前归档位置，也可填写历史旧根）', currentRoot);
+  const from = field('旧根目录（项目当前登记的归档位置）', currentRoot);
   from.className = 'grow';
   const to = field('新根目录（完整路径）');
   to.className = 'grow';
@@ -40,8 +40,8 @@ function relocateProject(project) {
 
   function updateModeHint() {
     modeHint.textContent = modeSelect.value === 'copy'
-      ? '换盘复制：把旧根目录内容复制到新空目录，保留旧库。只复制，不删除旧文件，不接管原工具。'
-      : '手动移走后重定位：只核对旧根与新根的文件对应关系并更新映射，不移动、不删除文件，也不保证原路径可读写。';
+      ? '将登记的项目文件和核验通过的对话记录复制到新空目录，重建归档清单。旧库保留。自行放入的其他文件不会复制。'
+      : '核对手动搬走的文件和对话记录，更新归档位置，必要时补建清单或更新清单中的旧路径。不会移动或删除原件。';
   }
 
   function invalidate(message = '') {
@@ -108,7 +108,7 @@ function relocateProject(project) {
       const oldRoot = from.value.trim();
       const newRoot = to.value.trim();
       const chosenMode = modeSelect.value;
-      if (!oldRoot) throw new Error('请填写旧根目录（默认当前归档位置，也可填写历史旧根）。');
+      if (!oldRoot) throw new Error('请填写旧根目录（项目当前登记的归档位置）。');
       if (!newRoot) throw new Error('请填写新根目录。');
       resultBox.replaceChildren(el('small', '', '正在核对旧根与新根的文件…'));
       try {
@@ -128,7 +128,7 @@ function relocateProject(project) {
     const newRoot = to.value.trim();
     const modeText = modeSelect.value === 'copy'
       ? '复制到新目录并切换映射（旧库保留，不删除旧文件）'
-      : '重新定位到新目录并更新映射（不移动、不删除文件）';
+      : '重新定位到新目录并更新映射与归档清单（不移动、不删除原件）';
     if (!window.confirm('再次确认应用？\n方式：' + modeText + '\n旧根：' + oldRoot + '\n新根：' + newRoot +
       '\n不接管原工具，不保证原路径可读写。')) return;
     const applyToken = token;

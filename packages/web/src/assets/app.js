@@ -36,6 +36,7 @@ const selected = new Set(), drafts = new Map();
 let data, projects, sessions, docs, garbage, scope = '', mode = 'home';
 let showTemporary = localStorage.getItem('showTemporaryProjects') === 'true';
 let onlyWithDocs = false, page = 0, busy = false;
+let sessionNavLimit = 80, sessionNavFilter = '';
 let fileDay = '', visibleFiles = new Set();
 let docType = 'doc', tool = '', statusFilter = '', order = 'size';
 let conflict = 'version', stub = false, selectionControls = [];
@@ -200,6 +201,8 @@ function isDocument(item) {
 
 function indexData(snapshot) {
   data = snapshot;
+  sessionNavLimit = 80;
+  sessionNavFilter = '';
   projects = new Map(data.projects.map(p => [p.projectId, { ...p, docs: [] }]));
   projects.delete('unclaimed');
   projects.set('unclaimed', { ...data.projects.find(p => p.projectId === 'unclaimed'),
@@ -272,6 +275,8 @@ $('systemSettings').onclick = () => openSettings();
 
 function resetFilters() {
   sessionPanelDay = fileDay = '';
+  sessionNavLimit = 80;
+  sessionNavFilter = '';
   docType = 'doc';
   tool = statusFilter = search.value = '';
   order = 'size';
@@ -334,6 +339,8 @@ function navigation() {
       choice(unclaimed.projectId, unclaimed.name, unclaimed.docs);
     }
   } else if (mode === 'sessions') {
+    const filterKey = tool + '|' + onlyWithDocs;
+    if (sessionNavFilter !== filterKey) { sessionNavFilter = filterKey; sessionNavLimit = 80; }
     const chips = box('chips');
     for (const [id, name] of Object.entries({ '': '全部', ...aiTools })) {
       chips.append(button(name, () => { tool = id; navigate(mode); }, tool === id ? 'active' : ''));
@@ -342,9 +349,18 @@ function navigation() {
       onlyWithDocs = value; navigate(mode);
     }), '仅看有产出文档的对话'));
     choice('', '全部对话', sessionDocs());
-    for (const s of allSessions) {
-      if (visibleSession(s))
-        choice(sessionKey(s), titleOf(s), s.docs, s.toolId);
+    const visible = allSessions.filter(visibleSession);
+    const listed = visible.slice(0, sessionNavLimit);
+    if (scope) {
+      const current = visible.find(s => sessionKey(s) === scope);
+      if (current && !listed.includes(current)) listed.push(current);
+    }
+    for (const s of listed) choice(sessionKey(s), titleOf(s), s.docs, s.toolId);
+    if (visible.length > listed.length) {
+      fragment.append(button('加载更多对话（剩余 ' + (visible.length - listed.length) + ' 条）', () => {
+        sessionNavLimit += 80;
+        navigation();
+      }));
     }
   }
   list.replaceChildren(fragment);
@@ -419,7 +435,8 @@ function renderContent(items) {
   const matches = (...parts) => parts.join(' ').toLowerCase().includes(query);
   const results = query ? items.filter(i => {
     const s = sessions.get(sessionKey(i));
-    return matches(i.displayPath, i.toolId, s && titleOf(s), ...i.projectIds.map(id => projects.get(id)?.name));
+    return (s && sessionTitleMatches(s, query)) ||
+      matches(i.displayPath, i.toolId, s && titleOf(s), ...i.projectIds.map(id => projects.get(id)?.name));
   }) : items;
   documents(results);
 }

@@ -23,6 +23,21 @@ function expand(file: string) {
   return path.resolve(file);
 }
 
+// Legacy manifests store absolute (or ~/) paths. New manifests store a path
+// relative to the archive directory and resolve it against the current root.
+function resolveArchivedPath(dir: string, value: string) {
+  if (/^~([\\/]|$)/.test(value) || path.isAbsolute(value) || path.win32.isAbsolute(value)) {
+    return assertPathWithinAllowedRoots(expand(value), [dir]);
+  }
+  const parts = value.split(/[\\/]/);
+  if (!value || value !== value.trim() || parts.some(part =>
+      !part || part === '.' || part === '..' || part !== part.trim() ||
+      /[ .]$/.test(part) || /[\x00-\x1f\x7f:]/.test(part))) {
+    throw new Error('Unsafe archive path');
+  }
+  return assertPathWithinAllowedRoots(path.resolve(dir, ...parts), [dir]);
+}
+
 export function assertSafeArchiveTargetDir(targetDir: string, allowedArchiveRoots = [os.homedir(), os.tmpdir()]) {
   const target = assertPathWithinAllowedRoots(expand(targetDir), allowedArchiveRoots.map(expand));
   let current = path.parse(target).root;
@@ -58,14 +73,16 @@ export function readArchiveManifest(directory: string, allowFallback = false): A
   if (data.version !== 1 || typeof data.projectId !== 'string' || !data.projectId.trim() ||
       !Array.isArray(data.entries)) throw new Error('Invalid archive manifest');
   for (const entry of data.entries) {
-    if (entry.projectId !== data.projectId || !['antigravity', 'codex', 'workbuddy', 'workspace'].includes(entry.toolId) ||
+    if (!entry || typeof entry !== 'object' ||
+        typeof entry.originalPath !== 'string' || typeof entry.archivedPath !== 'string' ||
+        entry.projectId !== data.projectId || !['antigravity', 'codex', 'workbuddy', 'workspace'].includes(entry.toolId) ||
         typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(entry.sha256) ||
         typeof entry.archivedAt !== 'string' || !Number.isFinite(Date.parse(entry.archivedAt)) ||
         (entry.sessionId !== undefined && typeof entry.sessionId !== 'string')) {
       throw new Error('Invalid archive entry');
     }
     entry.originalPath = expand(entry.originalPath);
-    entry.archivedPath = assertPathWithinAllowedRoots(expand(entry.archivedPath), [dir]);
+    entry.archivedPath = resolveArchivedPath(dir, entry.archivedPath);
     assertSafeArchiveTargetDir(path.dirname(entry.archivedPath), [dir]);
     const archived = lstatSync(entry.archivedPath, { throwIfNoEntry: false });
     if (archived && !archived.isFile()) throw new Error('Unsafe archive entry');

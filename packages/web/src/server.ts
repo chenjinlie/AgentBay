@@ -1,3 +1,5 @@
+import { ensureMoveManifests } from './relocationMetadata.js';
+import { transcriptInventory } from './relocationTranscripts.js';
 import {choices,selectedVersion} from './versions.js';
 import {buildPacket} from './packet.js';
 import {diffText} from './textDiff.js';
@@ -32,6 +34,7 @@ import { cookieToken, createSecurityHook, matchesToken } from './securityMiddlew
 import { measureVolumes, volumeDelta, type VolumeDelta, type VolumeSnapshot } from './diskUsage.js';
 
 interface ServerOptions {
+  relocationCopyFile?: typeof copyFile;
   token?: string;
   port?: number;
   ledgerDbPath?: string;
@@ -1156,7 +1159,8 @@ export function createServer(options: ServerOptions = {}) {
             const root=current.toolRoots[session.toolId];
             try {
               if (!root) throw Error();
-              const status=await archiveTranscript(session,current.items,root,target,op==='conversations/check',project.name);
+              const status=await archiveTranscript(session,current.items,root,target,op==='conversations/check',project.name,
+                (relative,sha) => getLedger().recordTranscript(project.projectId,target,id,relative,sha));
               if (op==='conversations/check') {
                 const linked=current.items.filter(i=>i.sessionId===session.sessionId && i.toolId===session.toolId &&
                   i.projectIds?.includes(project.projectId) && i.riskTier!=='protected');
@@ -1479,6 +1483,7 @@ export function createServer(options: ServerOptions = {}) {
   type RelocationPlan = {
     token: string; projectId: string; mode: 'copy' | 'locate'; from: string; to: string;
     entries: ArchiveManifestEntry[]; digest: string; expires: number; targetAtPreview: string;
+    transcripts: Transcript[];
     moveAtPreview: string | undefined; viewAtPreview: unknown;
   };
   let relocationPlan: RelocationPlan | undefined;
@@ -1554,17 +1559,45 @@ export function createServer(options: ServerOptions = {}) {
     }
   }
 
-  function rowsForEntries(entries: ArchiveManifestEntry[], from: string) {
-    return entries.map(entry => {
+  type Transcript = {relative:string;sha256:string};
+  async function transcriptsAt(root:string, projectId:string) {
+    const sessions = snapshot?.sessions.filter(s=>s.projectIds.includes(projectId)) ?? [];
+    const inventory = await transcriptInventory(root,sessions);
+    const hashes = new Map(inventory.map(t=>[t.relative,t.sha256]));
+    for (const proof of getLedger().transcriptReceipts(projectId,root)) {
+      if (hashes.get(String(proof.relative)) !== proof.sha) throw Error('已登记的对话封档缺失或发生变化');
+    }
+    return inventory;
+  }
+
+  async function checkTranscripts(root:string, projectId:string, expected:Transcript[]) {
+    if (JSON.stringify(await transcriptsAt(root,projectId)) !== JSON.stringify(expected))
+      throw Error('对话封档不一致，请核对新旧目录');
+  }
+
+  async function resetMoveQueue() {
+    await queue?.close();
+    queue=undefined;
+    pending=undefined;
+  }
+
+  function rowsForEntries(entries: ArchiveManifestEntry[], from: string, transcripts: Transcript[] = []) {
+    const pairs = entries.map(entry => {
       const relative = path.relative(from, entry.archivedPath);
       if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep))
         throw new Error('归档清单包含超出原根目录的路径');
       return { entry, relative };
     });
+    const files = new Map(pairs.map(p=>[p.relative,p.entry.sha256]));
+    for (const t of transcripts) {
+      if (files.has(t.relative)) throw Error('归档与对话文件重名');
+      files.set(t.relative,t.sha256);
+    }
+    return Array.from(files, ([relative,sha256])=>({relative,entry:{sha256}}));
   }
 
   async function inspectRelocation(mode: 'copy' | 'locate', from: string, to: string,
-    pairs: { entry: ArchiveManifestEntry; relative: string }[]): Promise<RelocationRow[]> {
+    pairs: { entry: {sha256:string}; relative: string }[]): Promise<RelocationRow[]> {
     const rows: RelocationRow[] = [];
     for (const { entry, relative } of pairs) {
       const shown = relative.split(path.sep).join('/');
@@ -1675,13 +1708,24 @@ export function createServer(options: ServerOptions = {}) {
           return reply.code(409).send({ error: '原位置必须是项目当前登记的归档位置，请刷新后重试' });
         const allEntries = ledger.listProjectArchives(projectId);
         const entries = allEntries.filter(entry => insideArchive(roots.from, entry.archivedPath));
-        if (!entries.length) return reply.code(409).send({ error: '当前归档位置没有可重定位的已登记原件' });
-        const pairs = rowsForEntries(entries, roots.from);
+        if (mode==='copy' && !roots.oldExists) throw Error('旧库不可用，请使用重定位');
+        const transcripts = await transcriptsAt(roots.oldExists ? roots.from : roots.to,projectId);
+        if (!roots.oldExists) {
+          const proofs = ledger.transcriptReceipts(projectId,roots.from);
+          const hashes = new Map(transcripts.map(t=>[t.relative,t.sha256]));
+          if (proofs.some(p=>hashes.get(String(p.relative))!==p.sha)) throw Error('新位置缺少已登记的对话封档或内容不一致');
+        }
+        if (!entries.length && !transcripts.length) return reply.code(409).send({ error: '当前归档位置没有可重定位的资料' });
+        const pairs = rowsForEntries(entries, roots.from, transcripts);
         const rows = await inspectRelocation(mode, roots.from, roots.to, pairs);
+        if (mode==='copy' && (await transcriptsAt(roots.to,projectId)).length)
+          throw Error('新位置已有对话封档，请使用空目录');
+        if (roots.oldExists) await ensureMoveManifests(roots.from,roots.from,entries,false);
+        await ensureMoveManifests(roots.from,roots.to,entries,false);
         const stats = relocationStats(rows);
         const canApply = stats.missing + stats.conflict + stats.unknown === 0 && rows.length > 0;
         const plan: RelocationPlan = { token: randomBytes(24).toString('hex'), projectId, mode,
-          from: roots.from, to: roots.to, entries, digest: digestEntries(allEntries), expires: Date.now() + 300_000,
+          from: roots.from, to: roots.to, entries, transcripts, digest: digestEntries(allEntries), expires: Date.now() + 300_000,
           targetAtPreview: project.archiveTargetDir, moveAtPreview: JSON.stringify(ledger.lastMove(projectId) ?? null),
           viewAtPreview: snapshot };
         if (canApply) relocationPlan = plan;
@@ -1705,7 +1749,10 @@ export function createServer(options: ServerOptions = {}) {
         const currentEntries = allCurrent.filter(entry => insideArchive(plan.from, entry.archivedPath));
         if (JSON.stringify(currentEntries) !== JSON.stringify(plan.entries) || digestEntries(allCurrent) !== plan.digest)
           return reply.code(409).send({ error: '归档台账已变化，请重新核对' });
-        const pairs = rowsForEntries(plan.entries, plan.from);
+        const roots = await relocationRoots(plan.from,plan.to,true);
+        if (roots.oldExists) await checkTranscripts(plan.from,projectId,plan.transcripts);
+        const pairs = rowsForEntries(plan.entries, plan.from, plan.transcripts);
+        await resetMoveQueue();
         if (plan.mode === 'copy') {
           if (!samePath(plan.from, project.archiveTargetDir)) return reply.code(409).send({ error: '原归档位置已变化，请重新核对' });
           const check = await inspectRelocation('copy', plan.from, plan.to, pairs);
@@ -1725,11 +1772,17 @@ export function createServer(options: ServerOptions = {}) {
               const before = await fingerprint(source);
               if (before.sha !== entry.sha256) throw new Error('复制前旧库文件校验和变化');
               await mkdir(path.dirname(target), { recursive: true });
-              await copyFile(source, target, constants.COPYFILE_EXCL);
+              await rejectSymlinkOrJunction(path.dirname(target));
+              await (options.relocationCopyFile ?? copyFile)(source, target, constants.COPYFILE_EXCL);
               const after = await fingerprint(target);
               if (after.sha !== entry.sha256 || after.bytes !== before.bytes) throw new Error('新文件写入后校验失败');
               copied++;
             }
+            await checkTranscripts(plan.from,projectId,plan.transcripts);
+            await checkTranscripts(plan.to,projectId,plan.transcripts);
+            await ensureMoveManifests(plan.from,plan.to,plan.entries,true);
+            if ((await inspectRelocation('locate',plan.from,plan.to,pairs)).some(r=>r.status!=='match'))
+              throw Error('复制期间归档文件已变化');
             // Re-read the ledger immediately before its transactional update. Copies
             // remain on disk in every failure case so nothing is ever silently deleted.
             const latestAll = ledger.listProjectArchives(projectId);
@@ -1753,6 +1806,8 @@ export function createServer(options: ServerOptions = {}) {
           if (check.some(row => row.status !== 'match'))
             return reply.code(409).send({ error: '新位置文件已变化，未更新映射，请重新核对', rows: check });
           try {
+            await checkTranscripts(plan.to,projectId,plan.transcripts);
+            await ensureMoveManifests(plan.from,plan.to,plan.entries,true);
             const latestAll = ledger.listProjectArchives(projectId);
             const latest = latestAll.filter(entry => insideArchive(plan.from, entry.archivedPath));
             const latestProject = ledger.getProject(projectId)!;
@@ -1781,14 +1836,19 @@ export function createServer(options: ServerOptions = {}) {
         try {
           const allEntries = ledger.listProjectArchives(projectId);
           entries = allEntries.filter(entry => insideArchive(last.to, entry.archivedPath));
-          if (digestEntries(allEntries) !== last.digest || !entries.length) throw new Error('当前归档清单与换盘记录不一致');
-          const pairs = rowsForEntries(entries, last.to);
+          const transcripts = await transcriptsAt(last.to,projectId);
+          await checkTranscripts(last.from,projectId,transcripts);
+          if (digestEntries(allEntries) !== last.digest || (!entries.length && !transcripts.length)) throw new Error('当前归档清单与换盘记录不一致');
+          await ensureMoveManifests(last.to,last.to,entries,false);
+          const pairs = rowsForEntries(entries, last.to,transcripts);
           const current = await inspectRelocation('locate', last.to, last.to, pairs);
           if (current.some(row => row.status !== 'match')) throw new Error('当前归档位置的文件已变化');
           // Mapped-back entries must already exist and match at the original root.
           const restored = await inspectRelocation('locate', last.to, last.from, pairs);
           if (restored.some(row => row.status !== 'match'))
             throw new Error('原归档位置缺少匹配文件，不能安全恢复映射');
+          await ensureMoveManifests(last.to,last.from,entries,false);
+          await resetMoveQueue();
           ledger.moveArchive(projectId, last.to, last.from, last.digest, true, entries);
           snapshot = undefined;
           return { ok: true, undo: publicUndo(ledger, projectId), restored: portablePath(last.from), retained: portablePath(last.to),

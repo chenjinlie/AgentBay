@@ -115,7 +115,8 @@ function writeManifest(dir: string, manifest: ArchiveManifest) {
   const file = manifestPathFor(dir);
   const tmp = file + '.' + randomUUID() + '.tmp';
   const json = JSON.stringify(manifest, (key, value) =>
-    key === 'originalPath' || key === 'archivedPath' ? portablePath(value) : value, 2);
+    key === 'archivedPath' ? path.relative(dir, value).split(path.sep).join('/') :
+    key === 'originalPath' ? portablePath(value) : value, 2);
   writeFileSync(tmp, json + '\n', { flag: 'wx', mode: 0o600 });
   try { renameSync(tmp, file); }
   catch (error) { unlinkSync(tmp); throw error; }

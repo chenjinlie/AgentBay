@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --experimental-strip-types --test test/conversationAI.test.ts test/conversations.test.ts test/archiveJobs.test.ts test/server.test.ts test/materialAI.test.ts test/excerpts.test.ts test/vault.test.ts test/settings.test.ts test/acceptance.test.ts test/textDiff.test.ts test/diskUsage.test.ts test/packet.test.ts test/phase2Api.test.ts",
+    "test": "npm run build && node --experimental-strip-types --test test/conversationAI.test.ts test/conversations.test.ts test/archiveJobs.test.ts test/server.test.ts test/materialAI.test.ts test/excerpts.test.ts test/vault.test.ts test/settings.test.ts test/acceptance.test.ts test/textDiff.test.ts test/diskUsage.test.ts test/packet.test.ts test/phase2Api.test.ts test/p0Clients.test.ts test/p0Integrity.test.ts test/p0Recovery.test.ts",
     "dev": "npm run build && node dist/cli.js"
   }
 }
