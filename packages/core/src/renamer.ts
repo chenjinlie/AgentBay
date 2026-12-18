@@ -38,7 +38,8 @@ export interface RenameBridges {
 
 function monthDay(updatedAt: string) {
   const parsed = new Date(updatedAt);
-  const date = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  if (!Number.isFinite(parsed.getTime())) return '日期待确认';
+  const date = parsed;
   return [date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('');
 }
 
@@ -70,6 +71,8 @@ function antigravityBridge(connection?: { address: string; token: string }): Nat
   const address = connection?.address ?? process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
   const token = connection?.token ?? process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
   if (!address || !token) return;
+  if (!/^(?:127\.0\.0\.1|localhost):\d{1,5}$/i.test(address))
+    return async () => { throw Error('Invalid local bridge'); };
   return async (sessionId, title) => {
     const response = await fetch('http://' + address + '/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations', {
       method: 'POST',
@@ -85,11 +88,12 @@ function antigravityBridge(connection?: { address: string; token: string }): Nat
     if (!result || typeof result !== 'object' || Array.isArray(result) || Object.keys(result).length) {
       throw new Error('Unexpected Antigravity response');
     }
+    if (!connection) throw new Error('Antigravity update pending');
   };
 }
 
 // Only use the default desktop profile. Old hub files survive application restarts.
-async function runningAntigravity(root: string) {
+export async function runningAntigravity(root: string, deleting = false) {
   if (process.platform !== 'win32' || path.relative(os.homedir(), root).replaceAll('\\', '/').toLowerCase() !== '.gemini/antigravity') return;
   const dir = path.join(root, 'daemon');
   const names = await readdir(dir).catch(() => []);
@@ -119,6 +123,13 @@ async function runningAntigravity(root: string) {
     if (!stat || stat.size > 8192) continue;
     const hub = JSON.parse(await readFile(file, 'utf8'));
     if (hub.pid === Number(pid) && hub.httpPort === Number(port) && typeof hub.csrfToken === 'string' && hub.csrfToken) {
+      if (deleting) return async (sessionId: string, _title: string) => {
+        const res = await fetch('http://' + address + '/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Codeium-Csrf-Token': hub.csrfToken, 'Connect-Protocol-Version': '1' },
+          body: JSON.stringify({ cascadeId: sessionId }), signal: AbortSignal.timeout(15000), redirect: 'error',
+        });
+        if (!res.ok || JSON.stringify(await res.json()) !== '{}') throw new Error('Delete not acknowledged');
+      };
       return antigravityBridge({ address, token: hub.csrfToken });
     }
   }
@@ -145,6 +156,9 @@ async function renameWorkBuddyBatch(root: string, items: RenameItem[]) {
     try {
       for (const item of items) {
         const result = statement.run(item.title, item.title, updatedAt, item.sessionId);
+        if (result.changes > 1) throw Error('Ambiguous WorkBuddy session');
+        const row = db.prepare('SELECT title, custom_title FROM sessions WHERE id = ?').get(item.sessionId);
+        if (result.changes && (row?.title !== item.title || row.custom_title !== item.title)) throw Error('WorkBuddy update pending');
         results.push(result.changes === 0 ? new Error('WorkBuddy session not found') : undefined);
       }
       db.exec('COMMIT');
@@ -191,6 +205,13 @@ async function renameCodexBatch(root: string, items: RenameItem[]) {
         try {
           if (bytesWritten !== buffer.length) throw new Error('Incomplete Codex index write');
           await handle.sync();
+          const written = Buffer.alloc(buffer.length);
+          await handle.read(written, 0, written.length, start);
+          if (!written.equals(buffer)) throw Error('Codex update pending');
+          if (db) {
+            const check = db.prepare('SELECT ' + (state?.hasName ? 'name' : 'title') + ' AS label FROM threads WHERE id = ?');
+            for (const item of accepted) if (check.get(item.sessionId)?.label !== item.title) throw Error('Codex update pending');
+          }
           db?.exec('COMMIT');
         } catch (error) {
           // Never remove another process's append on rollback.
@@ -262,9 +283,9 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
             if (read.get(items[index].sessionId)?.title === items[index].title) remaining.delete(index);
           }
         }
-        for (const index of remaining) results[index] = new Error('Antigravity update pending');
       } finally { db.close(); }
     }
+    for (const index of remaining) results[index] = new Error('Antigravity update pending');
     return results;
   }
 
@@ -349,9 +370,15 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
       for (const entry of staged) {
         if (db) db.exec('SAVEPOINT rename_item');
         try {
-          update?.run(entry.title, entry.id);
+          const changed = update?.run(entry.title, entry.id);
+          if (changed?.changes && (changed.changes !== 1 ||
+              db!.prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ?').get(entry.id)?.title !== entry.title))
+            throw Error('Antigravity update pending');
+          const before = await checkFileEntry(entry.file);
+          if (entry.original ? !before || !(await readFile(entry.file)).equals(entry.original) : before) throw Error('Annotation changed');
           await rename(entry.temp, entry.file);
           replaced.push(entry);
+          if (await readFile(entry.file, 'utf8') !== entry.after) throw Error('Antigravity update pending');
         } catch (error) {
           if (db) db.exec('ROLLBACK TO rename_item; RELEASE rename_item');
           results[entry.index] = error instanceof Error ? error : new Error(String(error));
@@ -417,7 +444,7 @@ function nativeWriters(bridges: RenameBridges): Partial<Record<ToolId, RenameWri
 export function previewTemplateRenames(sessions: SessionRecord[], options: RenameOptions = {}) {
   const template = options.template?.trim() || '{MMDD}|{type}|{topic}';
   const native = nativeWriters(options);
-  return sessions.map(({ toolId, sessionId, nativeTitle, canonicalTitle, suggestedTopic, updatedAt }) => {
+  return sessions.map(({ toolId, sessionId, nativeTitle, canonicalTitle, suggestedTopic, updatedAt, createdAt }) => {
     const override = options.overrides?.[toolId + ':' + sessionId] ?? options.overrides?.[sessionId];
     const cleaned = [canonicalTitle, nativeTitle, suggestedTopic]
       .map(value => value?.trim() === sessionId ? '' : value?.replace(UUID_RE, '').trim())
@@ -425,10 +452,10 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
     const title = cleaned.find(Boolean) || '对话摘要';
     const hasRealTopic = !!(override?.customTitle?.trim() || override?.topic?.trim() || cleaned.length);
     const canonical = canonicalTitle?.trim() ?? '';
-    const alreadyFormatted = canonical !== sessionId && /^\d{4}\|[^|]+\|.+$/.test(canonical);
-    const formatted = /^\d{4}\|([^|]+)\|(.+)$/.exec(title);
+    const alreadyFormatted = canonical !== sessionId && /^\d{4}[|｜][^|｜]+[|｜].+$/.test(canonical);
+    const formatted = /^\d{4}[|｜]([^|｜]+)[|｜](.+)$/.exec(title);
     const fields = {
-      MMDD: monthDay(updatedAt),
+      MMDD: monthDay(createdAt || updatedAt),
       type: override?.type?.trim() || formatted?.[1] || inferType(title),
       topic: override?.topic?.trim() || formatted?.[2] || cleanTopic(title),
     };
@@ -439,7 +466,7 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
       : '';
     return {
       toolId, sessionId, nativeTitle, currentCanonicalTitle: canonicalTitle, proposedTitle,
-      hasRealTopic, alreadyFormatted,
+      hasRealTopic, alreadyFormatted, needsConfirmation: !hasRealTopic || !Number.isFinite(Date.parse(createdAt || updatedAt)),
       willNativeRename: !!native[toolId],
     };
   });
@@ -541,14 +568,15 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
     }
   }
 
-  let nativeRenamed = 0, localAliased = 0, failed = 0;
+  let nativeRenamed = 0, localAliased = 0, failed = 0, unverified = 0;
   const results: Array<Omit<RenameRequest, 'nativeTitle' | 'previousTitle'> & { isLocalAlias: boolean; error?: string }> = [];
   const succeededByIndex = new Map(succeeded.map(item => [item.index, item]));
   requests.forEach((req, index) => {
     const base = { toolId: req.toolId, sessionId: req.sessionId, newTitle: req.newTitle };
     const error = errors.get(index);
     if (error !== undefined) {
-      failed++;
+      if (error.endsWith(' update pending')) unverified++;
+      else failed++;
       results.push({ ...base, isLocalAlias: !writers[req.toolId], error });
       return;
     }
@@ -562,5 +590,5 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
     else nativeRenamed++;
     results.push({ ...base, isLocalAlias: item.isLocalAlias });
   });
-  return { nativeRenamed, localAliased, failed, results };
+  return { nativeRenamed, localAliased, failed, unverified, results };
 }

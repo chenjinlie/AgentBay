@@ -15,13 +15,15 @@ test('material analysis redacts metadata, ignores private paths and requires evi
     displayPath: i === 2 ? '个人空间/' + name : name, riskTier: i === 3 ? 'protected' : 'history',
   }));
   await Promise.all(items.map((item, i) => writeFile(item.path, i ? 'do-not-send' : '历史版本 token=abcdef a@b.com')));
-  const row = { category: '会议纪要', origin: '来源不明', freshness: '历史版本', value: '项目溯源', reason: '版本记录', evidence: '历史版本' };
+  const row = { decision: 'keep', category: '会议纪要', origin: '来源不明', freshness: '历史版本', value: '项目溯源', reason: '版本记录', evidence: '历史版本' };
   const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({
     choices: [{ message: { content: JSON.stringify({ results: [{ ...row, id: 2 }, { ...row, id: 1 }] }) } }],
   }));
   const result = await analyzeMaterials(items, [root], model);
   const body = mock.mock.calls[0].arguments[1].body;
   assert.doesNotMatch(body, /agentbay-materials-|do-not-send|private-id|hidden\.txt|secret\.txt|abcdef|a@b\.com/);
+  assert.equal(result[0].decision, 'keep');
+  assert.equal(result[1].decision, 'review');
   assert.equal(result[0].category, '会议纪要');
   assert.match(result[0].reason, /原文“历史版本”/);
   assert.equal(result[0].freshness, '历史版本');

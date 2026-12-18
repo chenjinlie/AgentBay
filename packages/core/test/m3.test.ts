@@ -258,7 +258,7 @@ test('rescans retain both titles and compare source against the newest copy', as
   assert.ok(!await stale());
 });
 
-test('Antigravity environment bridge updates annotations and reports HTTP failures', async t => {
+test('Antigravity environment bridge acknowledgement without readback is unverified', async t => {
   const ledger = new AgentBayLedger(':memory:');
   const env = { ...process.env };
   t.after(() => {
@@ -273,7 +273,9 @@ test('Antigravity environment bridge updates annotations and reports HTTP failur
   const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({}));
   const request = { ...session, toolId: 'antigravity' as const, newTitle: '新标题' };
   assert.equal(previewTemplateRenames([request])[0].willNativeRename, true);
-  assert.equal((await applyRenames([request], ledger)).nativeRenamed, 1);
+  const result = await applyRenames([request], ledger);
+  assert.equal(result.nativeRenamed, 0);
+  assert.equal(result.unverified, 1);
   const [url, init] = mock.mock.calls[0].arguments;
   assert.equal(url, 'http://localhost:12345/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations');
   assert.equal(init.method, 'POST');
@@ -283,7 +285,7 @@ test('Antigravity environment bridge updates annotations and reports HTTP failur
   assert.equal((await applyRenames([{ ...request, newTitle: '失败' }], ledger)).failed, 1);
   mock.mock.mockImplementation(async () => new Response(null, { status: 403 }));
   assert.equal((await applyRenames([{ ...request, newTitle: '失败' }], ledger)).failed, 1);
-  assert.equal(ledger.getSessionAlias('antigravity', 'demo')?.canonicalTitle, '新标题');
+  assert.ok(!ledger.getSessionAlias('antigravity', 'demo'));
 });
 
 test('Codex updates current state, preserves prompts and excludes missing threads from JSONL', async t => {

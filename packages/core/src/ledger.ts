@@ -36,6 +36,16 @@ export class AgentBayLedger {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS archive_roots (dir TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS workspace_review (id INTEGER PRIMARY KEY, checkpoint TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS conversation_copies (
+        id TEXT PRIMARY KEY, session_key TEXT NOT NULL, title TEXT NOT NULL, saved TEXT NOT NULL,
+        raw_bytes INTEGER NOT NULL, compressed BLOB NOT NULL, removed INTEGER DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS archive_jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS archive_job_files (
+        job_id TEXT, item_id TEXT, data TEXT NOT NULL, PRIMARY KEY(job_id, item_id)
+      );
       CREATE TABLE IF NOT EXISTS session_aliases (
         tool_id TEXT NOT NULL,
         session_id TEXT NOT NULL,
@@ -142,6 +152,11 @@ export class AgentBayLedger {
     return this.db.prepare('SELECT * FROM session_aliases ORDER BY tool_id, session_id').all().map(aliasFromRow);
   }
 
+  latestCopy(toolId: ToolId, source: string) {
+    const row = this.db.prepare('SELECT * FROM archive_manifests WHERE tool_id=? AND original_path=? ORDER BY archived_at DESC, id DESC LIMIT 1').get(toolId, source);
+    return row && archiveFromRow(row);
+  }
+
   latestArchiveSha(toolId: ToolId, source: string): string | undefined {
     const row = this.db.prepare(`
       SELECT sha256 FROM archive_manifests WHERE tool_id = ? AND original_path = ?
@@ -168,7 +183,26 @@ export class AgentBayLedger {
     this.db.prepare('DELETE FROM scan_directories WHERE dir_path = ?').run(path.resolve(dirPath));
   }
 
+  archiveRoots(): string[] {
+    return this.db.prepare('SELECT dir FROM archive_roots').all().map(row => String(row.dir));
+  }
+
+  checkpoint(): {seen: string[]; at?: string} {
+    const row = this.db.prepare('SELECT checkpoint FROM workspace_review WHERE id=1').get();
+    return row ? JSON.parse(String(row.checkpoint)) : {seen: []};
+  }
+
+  reviewed(seen: string[]) {
+    const at = new Date().toISOString();
+    this.db.prepare('INSERT OR REPLACE INTO workspace_review VALUES (1,?)').run(JSON.stringify({seen, at}));
+    return at;
+  }
+
   upsertProject(mapping: ProjectMapping): void {
+    const old = this.getProject(mapping.projectId)?.archiveTargetDir;
+    if (old && old !== mapping.archiveTargetDir) {
+      this.db.prepare('INSERT OR IGNORE INTO archive_roots VALUES (?)').run(old);
+    }
     requireProject(mapping.projectId);
     this.db.prepare(`
       INSERT INTO projects (project_id, name, workspace_path, archive_target_dir, updated_at)
@@ -188,6 +222,55 @@ export class AgentBayLedger {
 
   listProjects(): ProjectMapping[] {
     return this.db.prepare('SELECT * FROM projects ORDER BY project_id').all().map(projectFromRow);
+  }
+
+  saveConversation(id: string, key: string, title: string, bytes: number, content: Buffer) {
+    this.db.prepare('INSERT OR IGNORE INTO conversation_copies(id,session_key,title,saved,raw_bytes,compressed) VALUES(?,?,?,?,?,?)')
+      .run(id, key, title, new Date().toISOString(), bytes, content);
+  }
+  conversationCopy(id: string) {
+    return this.db.prepare('SELECT compressed,session_key FROM conversation_copies WHERE id=?').get(id);
+  }
+  conversationCopies() {
+    return this.db.prepare('SELECT id,session_key AS key,title,saved,raw_bytes AS bytes,length(compressed) AS size,removed FROM conversation_copies ORDER BY saved DESC').all();
+  }
+  markConversationRemoved(id: string) {
+    this.db.prepare('UPDATE conversation_copies SET removed=1 WHERE id=?').run(id);
+  }
+
+  saveArchiveJob(id: string, data: string, changes: Array<{ itemId: string; data: string }>) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT INTO archive_jobs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(id, data);
+      const save = this.db.prepare('INSERT OR REPLACE INTO archive_job_files VALUES (?, ?, ?)');
+      for (const file of changes) save.run(id, file.itemId, file.data);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  archiveJobs() {
+    const files = this.db.prepare('SELECT data FROM archive_job_files WHERE job_id=? ORDER BY rowid');
+    return this.db.prepare('SELECT id,data FROM archive_jobs ORDER BY rowid').all().map(row => ({
+      data: String(row.data), files: files.all(row.id).map(file => String(file.data)),
+    }));
+  }
+
+  exclusiveArchivePath(file: string) {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM archive_manifests WHERE archived_path=? COLLATE NOCASE').get(file);
+    return row?.n === 1;
+  }
+
+  hasOtherArchiveSource(entry: ArchiveManifestEntry) {
+    return !!this.db.prepare('SELECT 1 FROM archive_manifests WHERE archived_path=? AND original_path<>? LIMIT 1')
+      .get(entry.archivedPath, entry.originalPath);
+  }
+
+  removeArchiveEntry(entry: ArchiveManifestEntry) {
+    this.db.prepare('DELETE FROM archive_manifests WHERE project_id=? AND original_path=? AND archived_path=? AND sha256=?')
+      .run(entry.projectId, entry.originalPath, entry.archivedPath, entry.sha256);
   }
 
   recordArchiveManifest(entry: ArchiveManifestEntry): void {

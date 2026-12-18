@@ -14,11 +14,11 @@
 - **Fragmented visibility:** Antigravity, Codex, and WorkBuddy use different roots, layouts, and lock conventions, so there is no single view of projects and disk usage.
 - **Lost work and no audit trail:** valuable outputs are easy to delete, and manual cleanup leaves no record of what was archived or where it went.
 
-AgentBay gives you one loopback-only Web dashboard and a stdio MCP interface. It classifies files with JSON rules, groups sessions by project, shows reclaimable space, archives selected artifacts with SHA-256 verification and a manifest, dry-runs cleanup before moving anything to the OS trash, and records operations in `~/.agentbay/agentbay.sqlite`.
+AgentBay gives you one loopback-only Web dashboard and a stdio MCP interface. It works fully offline without requiring any model configuration (external AI calls only run when explicitly requested). You can review legacy and newly discovered items together in a unified **Organize** pass, preview `{MMDD}|{type}|{topic}` batch titles, archive categorized project deliverables with SHA-256 verification and latest-version review, export **standalone UTF-8 Markdown transcripts** readable directly from Explorer after closing AgentBay, inspect per-disk storage and duplicate files (requiring an explicit keeper copy), enforce unified privacy exclusions across scan, cache, export, AI preview, and MCP (failing closed if policy config is corrupted), and dry-run OS recycle-bin cleanup with pre-execution rechecks tracked in `~/.agentbay/agentbay.sqlite`.
 
-Generate a Markdown handoff with decisions, next steps, and archive paths. Preview batch titles locally with `{MMDD}|{type}|{topic}`. Offline suggestions use conversation metadata, user messages or document headings. The preview indicates which tools will receive native titles and which conversations will use local aliases.
+Generate a Markdown handoff with decisions, next steps, and archive paths. Offline title suggestions use conversation metadata, user messages or document headings, and the preview indicates which tools will receive native titles versus local aliases.
 
-Add local project folders in the project view. Each scan visits up to 5,000 files per folder, skipping hidden files and common dependency and build directories. The initial view shows documents. Switch to all types for mixed selections. The archive dialog keeps originals by default. Project-wide archiving always copies without stubs and can optionally produce a downloadable AI assessment. The API keeps originals unless you set `trashSourceAfterVerify: true`. Only newly copied, individually verified, unlocked files qualify. Groups, duplicates, conflicts and failed copies keep their originals.
+Add local project folders in the project view. Each scan visits up to 5,000 files per folder, skipping hidden files and common dependency and build directories. The initial view shows documents; switch to all types for mixed selections. The archive dialog keeps originals by default. Project-wide archiving always copies without stubs and can optionally produce a downloadable AI assessment. The web task center queues verified copies and offers batch or per-file undo. Optional staging retains originals beside the source for seven days before recycling. The legacy synchronous API keeps originals unless you set `trashSourceAfterVerify: true`. Only newly copied, individually verified, unlocked files qualify. Groups, duplicates, conflicts and failed copies keep their originals.
 
 ### 3-tool capability matrix
 
@@ -86,10 +86,9 @@ npm run build && npm run typecheck && npm test
 
 Open a pull request with the rationale and any regression test updates. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide.
 
-### Roadmap (v2.0)
+### Release scope
 
-- Deterministic, zero-token **project evidence timeline** unifying multi-tool conversations, artifacts, and Git commits with direct source links.
-- Incremental **project review** extraction (separating verified execution from self-reported status) with multi-purpose Markdown export.
+[Phase 1](docs/phase-1.md) focuses on finding, organizing, safely cleaning up, and handing off work across Antigravity, Codex, and WorkBuddy (Windows-first). Unverified native conversation deletion remains **disabled by default (HTTP 403)** in production builds until per-client verification is completed, and cleanup never falls back to permanent deletion. Choosing another drive for new archive copies does not move existing archives or redirect live agent folders; relocation is deferred, so keep originals if clients still need old paths.
 
 ### License
 
@@ -104,9 +103,9 @@ Apache-2.0. See [LICENSE](LICENSE).
 - **工具之间相互割裂：** Antigravity、Codex、WorkBuddy 的根目录、目录布局和锁机制各不相同，缺少统一的项目与磁盘占用视图。
 - **成果容易误删、操作无迹可查：** 有价值产物容易被清理，手工操作也没有留下归档位置或清理记录。
 
-AgentBay 提供一个仅本机可访问的 Web 整理台和 stdio MCP 接口：按 JSON 规则给文件分级、按项目聚合会话、统计可回收空间；对选定产物执行带 SHA-256 校验和清单的归档；清理前先生成 Dry-Run，再只移入系统回收站；所有操作与归档索引都记入 `~/.agentbay/agentbay.sqlite`。
+AgentBay 提供一个仅本机回环可访问的 Web 整理台与 stdio MCP 接口，无需任何模型配置即可离线完成全部基础流程（仅在用户主动确认时才调用外部 AI）。你可以在同一页面集中查看遗留与新增待办、通过「集中整理」批量预览 `{MMDD}|{type}|{topic}` 改名、按类型执行带 SHA-256 校验与最新有效版本核对的项目归档、导出关闭应用后也能直接在资源管理器阅读的**独立 UTF-8 Markdown 对话档案**、按磁盘与工具查看占用及重复文件（必须显式指定保留对象，绝不回收最后一个有效副本）、在扫描/缓存/导出/AI 预览/MCP 中统一执行隐私排除（配置损坏时 fail-closed），并在清理前生成 Dry-Run、执行前逐项重查后仅移入系统回收站，全部操作记入 `~/.agentbay/agentbay.sqlite`。
 
-一键生成包含结论、待办和归档路径的 Markdown 续聊包。批量改名使用本地模板 `{MMDD}|{type}|{topic}`，可从会话元数据、用户消息或文档标题离线提取主题。预览会标明哪些名称将同步到原工具，哪些仅保存为本机别名。
+同时支持一键生成包含结论、待办和归档路径的 Markdown 续聊包；本地模板可从会话元数据、用户消息或文档标题离线提取主题，并在预览中明确标注哪些名称将同步到原工具、哪些仅保存为本机别名。
 
 ### 项目产出汇总
 
@@ -130,15 +129,28 @@ AgentBay 提供一个仅本机可访问的 Web 整理台和 stdio MCP 接口：�
 
 在批量改名预览勾选对话，点击「AI 阅读回答拟标题」。每条最多抽取最近 3 条可识别的助手回答，共 2000 字符。无可读回答或调用失败时保留原预览。核对后点击「应用改名」。
 
-在项目汇总中勾选文档，点击「AI 归档建议」。仅对 Markdown、TXT、CSV 的开头最多 1500 字符给出建议，不会调整勾选。Office、PDF、图片等仍可按来源汇总。模型每批最多并发 4 项，每项一次请求。网页在发送前显示模型服务和数量，节选可能包含敏感信息，请确认选中内容适合交给该服务。扫描、普通归档和模板改名不调用模型。
 
 ### 普通归档与扫描目录
 
-在「按项目看」选择项目，点击「归档全部项目资料」。默认跨页选中已关联的可归档资料，包括原始输入、AI 产出、代码和图片。只复制、校验并保留原件，同名不同内容保留版本。可以指定项目内独立子目录或其他数据盘上的普通文件夹，扫描时排除归档目录。工具记录、受保护文件和锁定项不进入全量归档。
+在「按项目看」选择项目，点击「归档项目资料」。默认跨页选中新增或更新文档，代码、媒体和其他文件按需选择。「汇总项目产出」默认仅选来源明确的新文档或更新文档。只复制、校验并保留原件，同名不同内容保留版本。可以指定项目内独立子目录或其他数据盘上的普通文件夹，扫描时排除归档目录。工具记录、受保护文件和锁定项不进入全量归档。
 
-可选「AI 分析所选资料」使用系统设置中的归档模型，确认后按每批最多 20 份发送文件名、来源线索、大小、修改时间和部分文本（TXT、MD、Markdown、CSV 最多 750 字）。Office、PDF 等仅使用元数据。来源、时效与用途仅供参考，分析不改变勾选。归档前可下载 Markdown 留存，关闭弹窗不会自动保存分析结果。
+两个入口的「AI 分析」独立于勾选，默认覆盖待归档文档，可另选非文档元数据或全部待归档资料。使用系统设置中的归档模型，确认后按每批最多 20 份发送文件名、来源线索、大小、修改时间和部分文本（TXT、MD、Markdown、CSV 最多 750 字）。Office、PDF 等仅使用元数据。来源、时效与用途仅供参考。点击「采用文档建议」才会应用建议归档和暂缓项。清理候选需人工复核，不会自动删除。归档前可下载 Markdown 留存，关闭弹窗不会自动保存分析结果。
 
-在「按项目看」添加本地目录。每个目录递归扫描最多 5,000 个文件，跳过隐藏项及常见依赖、构建目录。默认只展示文档，可切换到「全部类型」混选。归档弹窗默认保留原件，API 仅在显式传入 `trashSourceAfterVerify: true` 时启用。只有本次新复制、逐份校验通过且未锁定的单文件才会回收。目录组、去重、冲突跳过和复制失败的原件均保留。
+### 对话整理与独立封档
+
+通过「对话」或「集中整理」按项目与日期浏览会话，支持导出独立 UTF-8 Markdown 对话档案（按原顺序保留可读提问与回答，新增或追加内容自动增量更新，仅改名时同步关联不重复建档，手改、解析截断或后续新活跃时保护原档不被静默覆盖）。同时保留 SQLite gzip 压缩问答留存，便于检索查看，但不包含附件、工具日志、隐藏推理与执行环境，无法还原原工具会话，也不会释放原工具空间。AI 建议仅在用户主动发起时分析最近公开回答片段，绝不会自动勾选删除。
+
+为保障安全，**生产版默认关闭未验证的原生对话删除入口（后端返回 403 且前端入口禁用）**，在逐客户端版本完成安全准入验证前不会执行原生会话删除，也绝不降级为永久删除。
+
+### 后台归档与撤销
+
+网页提交任务后即可继续浏览，关闭网页不影响运行中的本地服务。左侧「任务中心」可查看文件明细、暂停、继续、取消后续处理和重试。任务按提交顺序处理，同一批次最多四路并发复制，同名文件顺序处理。暂停和取消在当前批次结束后生效。服务重启后未完成的复制任务暂停，完成扫描后可继续，已提交的单文件记录不会再次移动。
+
+默认保留原件。普通归档可选同盘暂存，校验通过后把原件移到原目录下的 `.agentbay-stage/<任务编号>/`。暂存仍占用磁盘，文件系统需要支持硬链接。不支持时保留原件并提示。服务启动及运行期间每小时检查一次，满七天后重新核对副本和暂存文件，再批量送入系统回收站。关闭服务期间不执行到期处理。
+
+任务中心可撤销新任务的整个批次或在明细中撤销单个文件。先恢复暂存原件，再移除本次新建且未修改的副本。遇到重名、文件被修改或无法验证时保留冲突文件。共用副本、原先存在的文件、目录组和搬家纸条不会被自动删除。已过期回收的原件请从系统回收站恢复。旧版归档记录不支持任务撤销。
+
+在「按项目看」添加本地目录。每个目录递归扫描最多 5,000 个文件，跳过隐藏项及常见依赖、构建目录。默认只展示文档，可切换到「全部类型」混选。归档弹窗默认保留原件。旧同步接口仅在显式传入 `trashSourceAfterVerify: true` 时启用。只有本次新复制、逐份校验通过且未锁定的单文件才会回收。目录组、去重、冲突跳过和复制失败的原件均保留。
 
 ### 三工具能力矩阵
 
@@ -206,10 +218,9 @@ npm run build && npm run typecheck && npm test
 
 提交 PR 时说明分级理由，并在行为变化时补充回归测试。完整说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-### 路线图（v2.0）
+### 一期开源范围
 
-- **零 Token 项目证据时间线**：把多工具会话、产出文档与 Git 提交按时间串联，支持一键跳转到原始证据。
-- **增量项目复盘引擎**：基于内容哈希缓存提取关键决策与卡点（严格区分“已验证落地”与“仅对话自述”），支持多用途 Markdown 复盘导出。
+[一期需求与验收](docs/phase-1.md)聚焦查找成果、集中整理、独立对话封档、安全清理和跨工具续聊（Windows 优先）。未验证的原生对话删除在生产版继续默认关闭，清理操作绝不回退为永久删除。新归档可以另选磁盘；历史归档换盘与原工具活动目录迁移留待后续迭代，需要原工具按旧路径读写时请保留原件，长期知识管理和深度复盘单独规划。
 
 ### 许可证
 

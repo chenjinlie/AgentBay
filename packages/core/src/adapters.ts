@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { detectStaleArchives } from './staleness.js';
 import type { AgentBayLedger } from './ledger.js';
+import type { PrivacyScope } from './privacy.js';
 import { classifyRelativePath, loadToolRules, type ToolRuleFile } from './rules.js';
 import { assertSafeArchiveTargetDir } from './manifest.js';
 import { assertPathWithinAllowedRoots, isRedirectStub, rejectSymlinkOrJunction } from './security.js';
@@ -23,6 +24,9 @@ export class ScanRegistry {
   }
 
   getById(id: string) { return this.entries.get(id)?.item; }
+  restore(item: ScanItem) {
+    if (!this.entries.has(item.itemId)) this.entries.set(item.itemId, { item, check: item.toolId === 'workspace' ? undefined : async () => true });
+  }
   remove(id: string) { this.entries.delete(id); }
   listAll() { return Array.from(this.entries.values(), e => e.item); }
   clear() { this.entries.clear(); }
@@ -35,6 +39,7 @@ export class ScanRegistry {
 }
 
 interface ScanOptions {
+  privacy?: PrivacyScope;
   allowedArchiveRoots?: string[];
   rulesDir?: string;
   homeDir?: string;
@@ -86,6 +91,7 @@ async function summarize(dir: string, needsArchive?: ArchiveCheck): Promise<Entr
     for (const [index, entries] of listings.entries()) {
       entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
       for (const entry of entries) {
+        if (entry.name.toLowerCase() === '.agentbay-stage') { incomplete = true; continue; }
         const file = path.join(batch[index], entry.name);
         if (entry.isSymbolicLink()) incomplete = true;
         else if (entry.isDirectory()) {
@@ -115,15 +121,20 @@ async function summarize(dir: string, needsArchive?: ArchiveCheck): Promise<Entr
 }
 
 async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: ArchiveCheck,
-  dir = root): AsyncGenerator<Entry> {
-  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  dir: string, onPartial: (error?: unknown) => void): AsyncGenerator<Entry> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
+    if (dir === root) throw error;
+    onPartial(error);
+    return [];
+  });
   entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   for (let i = 0; i < entries.length; i += 32) {
     const batch = entries.slice(i, i + 32);
     const stats = await Promise.all(batch.map(e => e.isSymbolicLink() ? undefined :
-      lstat(path.join(dir, e.name)).catch(() => undefined)));
+      lstat(path.join(dir, e.name)).catch(error => { onPartial(error); return undefined; })));
     for (const [j, info] of stats.entries()) {
       const name = batch[j].name;
+      if (name.toLowerCase() === '.agentbay-stage') continue;
       const file = path.join(dir, name);
       if (info?.isFile()) {
         if (await isRedirectStub(file)) continue;
@@ -142,9 +153,9 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
         const depth = parts.length;
         const sharded = top === 'file-history' || top === 'blobs';
         if (depth === 1 && sharded && rule.riskTier !== 'protected') {
-          const children = await readdir(file, { withFileTypes: true }).catch(() => []);
+          const children = await readdir(file, { withFileTypes: true }).catch(error => { onPartial(error); return []; });
           if (children.some(child => child.isDirectory())) {
-            yield* walk(root, rules, needsArchive, file);
+            yield* walk(root, rules, needsArchive, file, onPartial);
             continue;
           }
         }
@@ -156,11 +167,12 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
           (depth === 3 && (top === 'projects' || top === 'workspace') && !/^(sessions|plans|attachments|generated_images|visualizations)$/i.test(name));
         if (rule.riskTier === 'protected' || (uniform && (bulk || subtree || internalData.test(name)))) {
           const group = await summarize(file, archiveFolders.test(rel + '/') ? needsArchive : undefined);
+          if (group.incomplete) onPartial();
           if (group.count === 1 && (rule.riskTier === 'safe' || rule.category === 'backup') && group.single) {
             yield { file: group.single, size: group.size, mtime: group.mtime };
           } else if (group.count) yield group;
         } else {
-          yield* walk(root, rules, needsArchive, file);
+          yield* walk(root, rules, needsArchive, file, onPartial);
         }
       }
     }
@@ -418,13 +430,22 @@ async function isAntigravitySubagent(root: string, folder: string, cache: Map<st
 }
 
 interface ExternalSessionMeta {
+  createdAt?: string;
   title?: string;
   cwd?: string;
   suggestedTopic?: string;
   updatedAt?: string;
 }
 
-async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames: Map<string, string>) {
+function sessionDate(raw: unknown) {
+  let millis = Number(raw);
+  if (typeof raw === 'string' && /^\d{4}-\d\d-\d\dT/.test(raw)) millis = Date.parse(raw);
+  else if (millis < 1e11) millis *= 1000;
+  return Number.isSafeInteger(millis) && millis > 0 && millis < 253402300800000
+    ? new Date(millis).toISOString() : undefined;
+}
+
+async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames: Map<string, string>, partial: () => void) {
   const result = new Map<string, ExternalSessionMeta & { updatedAt: string }>();
   function merge(id: unknown, values: ExternalSessionMeta, mtime: number) {
     if (typeof id !== 'string' || !id.trim()) return;
@@ -432,23 +453,25 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
     const title = values.title || prev?.title;
     result.set(id, {
       title, cwd: values.cwd || prev?.cwd,
+      createdAt: values.createdAt ?? prev?.createdAt,
       suggestedTopic: title ? undefined : prev?.suggestedTopic || values.suggestedTopic,
-      updatedAt: values.updatedAt || prev?.updatedAt || new Date(mtime).toISOString(),
+      updatedAt: values.updatedAt ?? prev?.updatedAt ?? new Date(mtime).toISOString(),
     });
   }
   if (toolId === 'codex') {
     const file = path.join(root, 'session_index.jsonl');
-    const stat = await lstat(file).catch(() => undefined);
+    const stat = await lstat(file).catch(error => { if (error.code !== 'ENOENT') partial(); return undefined; });
     const handle = stat?.isFile() ? await open(file, 'r').catch(() => undefined) : undefined;
+    if (stat && !handle) partial();
     if (handle && stat) try {
       for await (const line of handle.readLines()) {
         try {
           const row = JSON.parse(line);
           const updatedAt = Number.isFinite(Date.parse(row.updated_at)) ? new Date(row.updated_at).toISOString() : undefined;
-          merge(row.id, { title: sanitizeTitle(row.thread_name), updatedAt }, stat.mtimeMs);
-        } catch { /* Skip malformed index lines. */ }
+          merge(row.id, { title: sanitizeTitle(row.thread_name), createdAt: sessionDate(row.created_at), updatedAt }, stat.mtimeMs);
+        } catch { if (line.trim()) partial(); }
       }
-    } catch { /* An index being rewritten should not block scanning. */ }
+    } catch { partial(); }
     finally { await handle.close(); }
     const state = await openCodexState(root, true).catch(() => undefined);
     if (state) {
@@ -479,9 +502,17 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
       if (toolId === 'workbuddy') {
-        const rows = db.prepare('SELECT id, title, custom_title, cwd FROM sessions').iterate();
+        const columns = new Set(db.prepare('PRAGMA table_info(sessions)').all().map(c => c.name));
+        const deleted = columns.has('deleted_at');
+        const times = ['last_activity_at', 'updated_at'].filter(key => columns.has(key));
+        const creation = columns.has('created_at') ? ', created_at' : '';
+        const rows = db.prepare('SELECT id, title, custom_title, cwd' + creation + times.map(key => ', ' + key).join('') + ' FROM sessions' +
+          (deleted ? ' WHERE coalesce(deleted_at,0)<=0' : '')).iterate();
         for (const row of rows) {
-          merge(row.id, { title: sanitizeTitle(row.custom_title) || sanitizeTitle(row.title),
+          // Database mtime changes for unrelated sessions. Only use per-session evidence.
+          const latest = times.map(key => sessionDate(row[key]) ?? '').sort().at(-1);
+          merge(row.id, { updatedAt: latest ?? '', createdAt: sessionDate(row.created_at),
+            title: sanitizeTitle(row.custom_title) || sanitizeTitle(row.title),
             cwd: firstWorkspace(row.cwd) }, stat.mtimeMs);
         }
       } else {
@@ -510,7 +541,7 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
         } catch { /* Annotations remain usable without a summary index. */ }
       }
     } finally { db.close(); }
-  } catch { /* Missing or locked databases never block scanning. */ }
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') partial(); }
 
   if (toolId === 'antigravity') {
     const folder = path.join(root, 'annotations');
@@ -530,7 +561,9 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
 }
 
 export function projectKey(workspace: string): string {
-  const normalized = workspace.replaceAll('\\', '/').replace(/\/+$/, '');
+  const slashes = workspace.replaceAll('\\', '/');
+  const normalized = (/^(?:[a-z]:\/|\/\/)/i.test(slashes)
+    ? path.win32.normalize(slashes).replaceAll('\\', '/') : path.posix.normalize(slashes)).replace(/\/+$/, '');
   return createHash('sha256').update(process.platform === 'win32' ? normalized.toLowerCase() : normalized)
     .digest('hex').slice(0, 16);
 }
@@ -609,7 +642,7 @@ async function* verifiedArtifacts(candidates: Map<string, IndexedArtifact>, tool
   for (let i = 0; i < files.length; i += 32) {
     const batch = await Promise.all(files.slice(i, i + 32).map(async ({ file, sessionId, cwd, timestamp }) => {
       if (toolRoots.some(root => contains(root, file)) ||
-          /(?:^|[\\/])(?:\.workbuddy|\.codex|\.gemini[\\/]antigravity|\.agentbay|\.git|node_modules)(?:[\\/]|$)/i.test(file)) return;
+          /(?:^|[\\/])(?:\.agentbay-stage|\.workbuddy|\.codex|\.gemini[\\/]antigravity|\.agentbay|\.git|node_modules)(?:[\\/]|$)/i.test(file)) return;
       const workspace = cwd && localPath(cwd);
       const inWorkspace = workspace && workspace !== path.parse(workspace).root && contains(workspace, file);
       const root = inWorkspace ? workspace : path.dirname(file);
@@ -636,7 +669,14 @@ async function* verifiedArtifacts(candidates: Map<string, IndexedArtifact>, tool
   }
 }
 
+type ToolStatus = 'available' | 'missing' | 'denied' | 'unsupported' | 'partial';
+function failureStatus(error: unknown): ToolStatus {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === 'ENOENT' ? 'missing' : code === 'EACCES' || code === 'EPERM' ? 'denied' : 'unsupported';
+}
+
 abstract class FileAdapter implements ToolAdapter {
+  status: ToolStatus = 'missing';
   abstract readonly toolId: ToolId;
   readonly capabilities = {
     canNativeRename: true, canInferWorkspace: true, canParseBlobs: false, canDetectLocks: true,
@@ -699,19 +739,34 @@ abstract class FileAdapter implements ToolAdapter {
       }
       return id;
     }))];
+    const privacy = this.options.privacy;
+    const blocked = new Set<string>();
+    const outcomes = new Set<ToolStatus>();
+    const partial = () => outcomes.add('partial');
     for (const root of new Set(roots)) {
-      try { await rejectSymlinkOrJunction(root); } catch { continue; }
+      try { await rejectSymlinkOrJunction(root); } catch (error) { outcomes.add(failureStatus(error)); continue; }
       // A state-only thread must not add a phantom session or bypass transcript filtering.
       const codexNames = new Map<string, string>();
-      const extMeta = await loadExternalSessionMeta(this.toolId, root, codexNames);
+      const extMeta = await loadExternalSessionMeta(this.toolId, root, codexNames, partial);
+      for (const [id,meta] of extMeta) if (privacy?.denies(meta.cwd)) blocked.add(id);
       const checkedTranscripts = new Set<string>();
       const subagentCache = new Map<string, boolean>();
       const locks = await readLocks(this.toolId, root);
       if (this.toolId === 'workbuddy') await collectArtifacts(root, extMeta, artifacts);
-      for await (const entry of walk(root, rules, needsArchive)) {
+      for await (const entry of walk(root, rules, needsArchive, root, partial)) {
         const { file, size, mtime, count, digest } = entry;
         const rel = path.relative(root, file).split(path.sep).join('/');
         const { riskTier, category } = classifyRelativePath(rel, rules);
+        const transcriptId = this.toolId === 'workbuddy' && /^projects\/[^/]+\/[^/]+\.jsonl$/i.test(rel)
+          ? path.basename(file,'.jsonl') : inferSession(rel,this.toolId);
+        if (transcriptId && blocked.has(transcriptId)) continue;
+        if (this.toolId === 'workbuddy' && /^projects\/[^/]+\/[^/]+\.jsonl$/i.test(rel)) {
+          const meta = extMeta.get(path.basename(file, '.jsonl'));
+          if (meta && mtime > 0) {
+            const updated = new Date(mtime).toISOString();
+            if (updated > meta.updatedAt) meta.updatedAt = updated;
+          }
+        }
         const sessionId = riskTier === 'safe' || riskTier === 'protected' ? undefined : inferSession(rel, this.toolId);
         const codexArtifact = this.toolId === 'codex' && category === 'artifacts';
         const locked = !!entry.incomplete || locks(rel, mtime, sessionId, category);
@@ -729,12 +784,21 @@ abstract class FileAdapter implements ToolAdapter {
         const inferTopic = this.toolId === 'codex' && !indexedTitle && /^rollout-.*\.jsonl$/i.test(path.basename(file));
         const meta = !count && !codexArtifact && riskTier !== 'protected' && (sessionId || archiveFolders.test(rel))
           ? await metadata(file, inferTopic, size) : {};
-        const projectIds = projectIdsFor(workspaceNames(ext?.cwd ? { ...meta, cwd: ext.cwd } : meta, rel));
+        const workspaces = workspaceNames(ext?.cwd ? { ...meta, cwd: ext.cwd } : meta, rel);
+        if (workspaces.some(w=>privacy?.denies(w))) {
+          if (sessionId) blocked.add(sessionId);
+          continue;
+        }
+        const projectIds = projectIdsFor(workspaces);
         if (sessionId && !codexArtifact) {
           const session: SessionRecord = sessions.get(sessionId) ?? {
             toolId: this.toolId, sessionId, nativeTitle: '', canonicalTitle: sessionId,
             isLocalAlias: false, projectIds: [], updatedAt: '', locked,
           };
+          if (this.toolId === 'codex' && meta.type === 'session_meta' && /^(?:archived_)?sessions\//.test(rel)) {
+            const created = sessionDate(meta.timestamp);
+            if (created) session.createdAt = created;
+          }
           const explicitTitle = sanitizeTitle(meta.nativeTitle) || sanitizeTitle(meta.title) || sanitizeTitle(meta.sessionTitle);
           const resolvedTitle = indexedTitle || explicitTitle;
           if (resolvedTitle) {
@@ -771,17 +835,31 @@ abstract class FileAdapter implements ToolAdapter {
           unarchivedWarning: entry.warning ?? (archiveFolders.test(rel) && needsArchive(file)),
         }, check));
       }
+      outcomes.add('available');
       // Some tools retain an index entry without a separate transcript or artifact.
       for (const [sessionId, ext] of extMeta) {
-        if (sessions.has(sessionId)) continue;
+        if (blocked.has(sessionId)) continue;
+        const existing = sessions.get(sessionId);
+        if (existing) {
+          if (!existing.createdAt && ext.createdAt) existing.createdAt = ext.createdAt;
+          if (this.toolId === 'workbuddy' && ext.updatedAt > existing.updatedAt) existing.updatedAt = ext.updatedAt;
+          continue;
+        }
         const updatedAt = ext.updatedAt;
         sessions.set(sessionId, {
           toolId: this.toolId, sessionId, nativeTitle: ext.title ?? '', canonicalTitle: ext.title || sessionId,
           suggestedTopic: ext.suggestedTopic, updatedAt, isLocalAlias: false,
+          ...(ext.createdAt ? {createdAt:ext.createdAt} : {}),
           projectIds: projectIdsFor(workspaceNames({ cwd: ext.cwd }, '')),
           locked: locks('sessions/', Date.parse(updatedAt), sessionId),
         });
       }
+    }
+    for (const [key,a] of artifacts) if (blocked.has(a.sessionId) || privacy?.denies(a.file)) artifacts.delete(key);
+    for (const id of blocked) sessions.delete(id);
+    for (let i=items.length-1;i>=0;i--) if (blocked.has(items[i].sessionId ?? '')) {
+      registry.remove(items[i].itemId);
+      items.splice(i,1);
     }
     for await (const artifact of verifiedArtifacts(artifacts, toolRoots, this.options)) {
       const { file, sessionId, cwd, root, updatedAt, displayPath, sizeBytes, modifiedAt } = artifact;
@@ -800,6 +878,7 @@ abstract class FileAdapter implements ToolAdapter {
         unarchivedWarning: needsArchive(file),
       }));
     }
+    this.status = outcomes.size > 1 ? 'partial' : [...outcomes][0] ?? 'missing';
     this.sessions = [...sessions.values()];
     for (const session of this.sessions) {
       if (!session.projectIds.length) session.projectIds = ['unclaimed'];
@@ -842,6 +921,7 @@ async function* workspaceFiles(root: string, excluded: string[], partial: () => 
   for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
     const file = assertPathWithinAllowedRoots(path.join(dir, entry.name), [root]);
+    if (excluded.some(target=>contains(target,file))) continue;
     if (entry.isDirectory()) {
       if (!ignoredWorkspaceDirs.test(entry.name) && !excluded.some(target => contains(target, file))) {
         yield* workspaceFiles(root, excluded, partial, file);
@@ -866,6 +946,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   const artifactRoots = new Set<string>();
   const indexed = new Map<string, ScanItem>();
   const toolRoots: Partial<Record<ToolId, string>> = {};
+  const toolStatus: Partial<Record<ToolId, ToolStatus>> = {};
   const sessions: SessionRecord[] = [];
   const projects = new Map<string, {
     projectId: string; name: string; workspacePath?: string; archiveTargetDir?: string; isScanDir?: boolean;
@@ -877,11 +958,25 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     const rootDir = options.rootOverrides?.[ruleFile.toolId];
     const roots = (rootDir ? [rootDir] : ruleFile.roots).map(root => path.resolve(root));
     for (const root of roots) scanRoots.add(root);
+    // Native indexes can refer to siblings. Skip the entire adapter on a partial root exclusion.
+    if (roots.some(root=>options.privacy?.overlaps(root))) {
+      toolStatus[ruleFile.toolId]='denied';
+      continue;
+    }
     // Never guess which native store to update if a tool spans multiple roots.
     if (roots.length === 1) toolRoots[ruleFile.toolId] = roots[0];
     const Adapter = adapters[ruleFile.toolId];
     const adapter = new Adapter({ ...options, registry, ruleFile, rootDir, toolRoots: allToolRoots });
-    const scanned = await adapter.scan();
+    let scanned: ScanItem[];
+    try {
+      scanned = await adapter.scan();
+      toolStatus[ruleFile.toolId] = adapter.status;
+    } catch (error) {
+      toolStatus[ruleFile.toolId] = failureStatus(error);
+      for (const item of registry.listAll()) if (item.toolId === ruleFile.toolId) registry.remove(item.itemId);
+      delete toolRoots[ruleFile.toolId];
+      continue;
+    }
     for (const root of adapter.artifactRoots) artifactRoots.add(root);
     for (const item of scanned) if (item.isWorkspaceFile) indexed.set(pathKey(item.path), item);
     sessions.push(...await adapter.listSessions());
@@ -891,9 +986,32 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
         ...(isTemporary ? { isTemporary: true } : {}) });
     }
   }
-  const excluded = (options.ledger?.listProjects() ?? []).flatMap(row => row.archiveTargetDir ? [row.archiveTargetDir] : []);
+  const excluded = [...options.privacy?.excluded ?? [], ...options.ledger?.archiveRoots() ?? [],
+    ...(options.ledger?.listProjects() ?? []).flatMap(row => row.archiveTargetDir ? [row.archiveTargetDir] : [])];
   const partialProjects = new Set<string>();
   const workbuddySessions = new Map(sessions.filter(s => s.toolId === 'workbuddy').map(s => [s.sessionId, s]));
+  // A project folder may be shared with live sessions. Re-read their native lock
+  // stores on every check so a lock created after the preview still stops cleanup.
+  const projectLocked = async (projectIds: string[]) => {
+    const ids = new Set(projectIds);
+    for (const session of sessions) {
+      if (!session.projectIds.some(id => ids.has(id))) continue;
+      const root = toolRoots[session.toolId];
+      if (!root) {
+        if (session.locked) return true;
+        continue;
+      }
+      try {
+        const locks = await readLocks(session.toolId, root);
+        if (session.toolId === 'workbuddy'
+          ? await locks('sessions', Date.now(), session.sessionId, 'state')
+          : await locks('', Date.now(), session.sessionId, 'state')) return true;
+      } catch {
+        return true; // Fail closed when a native lock store cannot be inspected.
+      }
+    }
+    return false;
+  };
   for (const { dirPath, name } of options.ledger?.listScanDirs() ?? []) {
     let root: string;
     try {
@@ -920,7 +1038,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
           riskTier: 'history', category: 'project_docs', projectId, projectIds: [projectId], locked: false,
           sizeBytes: size, modifiedAt: new Date(mtime).toISOString(),
           unarchivedWarning: !options.ledger?.hasArchive('workspace', file),
-        });
+        }, item => projectLocked(item.projectIds ?? [projectId]));
       }
 
     }
@@ -987,7 +1105,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
   }
   return {
     overview, projects: [...projects.values()], unclaimed: items.filter(i => i.projectId === 'unclaimed'),
-    sessions, items, registry, toolRoots, partialProjects, scanRoots: [...scanRoots],
+    sessions, items, registry, toolRoots, toolStatus, partialProjects, scanRoots: [...scanRoots],
     allowedRoots: [...new Set([...scanRoots, ...artifactRoots])],
   };
 }

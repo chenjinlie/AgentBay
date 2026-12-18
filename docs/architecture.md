@@ -39,8 +39,8 @@ Shared boundary / 共同边界: archive operations only copy and verify, cleanup
 
 ## 3. 复制 + SHA-256 归档流水线与双清单 / Copy + SHA-256 Archive Pipeline & Dual Manifests
 
-Archiving is decoupled from deletion: it copies verified bytes into an archive directory and never deletes, moves, or renames the source.  
-归档与删除彻底解耦：只把已校验的字节复制到归档目录，绝不删除、移动或重命名源文件。
+Project material collection retains originals. A separate, optional post-verification step in ordinary archive jobs can stage eligible originals for recycling.<br>
+项目资料汇总保留原件。普通归档可另选校验后暂存并回收符合条件的原件，此时旧路径可能失效。
 
 **中文**
 
@@ -60,7 +60,7 @@ Archiving is decoupled from deletion: it copies verified bytes into an archive d
 2. **Expansion and accounting:** Write a `pending` ledger row per item. Handle a single file directly or recursively enumerate regular files in a directory group, checking allowed roots, rejecting links, requiring unchanged source type, and skipping AgentBay `.archived.md` redirect stubs to avoid re-archiving.
 3. **Source digest and dedupe:** Compute the source SHA-256 as a stream. Look up the latest ledger archive for `(projectId, source path)` and matching manifest entries for the same source path and digest; if the previous archived path is in this target directory and still has the same digest, reuse it and count the item as a deduped skip.
 4. **Conflict policy:** When the target name holds different content, `version` (Web default) creates version names starting at `name.v2.<sha8><ext>`; `skip` records `skipped` / `Name conflict`.
-5. **Exclusive copy and verification:** Create the target with `open(target, 'wx', 0o600)`, stream the copy, then recompute the target SHA-256 and require equality with the source digest. On failure, unlink only the target created by this operation; the source is never modified.
+5. **Exclusive copy and verification:** Create the target with `open(target, 'wx', 0o600)`, stream the copy, then recompute the target SHA-256 and require equality with the source digest. On failure, unlink only the target created by this operation; the copy step leaves the source unchanged.
 6. **Dual manifests:**
    - **Archive-side machine manifest:** `<archive>/.agentbay/manifest.json` contains `version: 1`, one `projectId`, `updatedAt`, and `entries[]` with `originalPath`, `archivedPath`, `sha256`, `archivedAt`, `toolId`, optional `sessionId`, and `projectId`. One archive directory belongs to one project; a mismatch raises `Different archive project`. Paths are made portable relative to `~/` when under the home directory, and the manifest is written via a temporary file plus atomic rename with mode `0600`.
    - **Source-side human stub:** `<source>.archived.md` (or a `.1.archived.md`-style suffix on name collision) sits next to the original, starts with `<!-- AgentBay archive -->`, and records the project ID, portable original/archive paths, archive time, and SHA-256. It is created by default when `writeRedirectStub !== false` with mode `0600`; scanners and the archiver recognize the marker and skip stubs.
@@ -68,8 +68,8 @@ Archiving is decoupled from deletion: it copies verified bytes into an archive d
 
 ## 4. SQLite 操作账本 / SQLite Operation Ledger
 
-`AgentBayLedger` uses Node's built-in `node:sqlite` (`DatabaseSync`) at `~/.agentbay/agentbay.sqlite` by default and creates the parent directory as needed. It is AgentBay's own database; it never mutates Antigravity, Codex, or WorkBuddy state.  
-`AgentBayLedger` 使用 Node 内置的 `node:sqlite`（`DatabaseSync`），默认数据库为 `~/.agentbay/agentbay.sqlite`，并按需创建父目录。它只属于 AgentBay，绝不修改 Antigravity、Codex 或 WorkBuddy 的状态。
+`AgentBayLedger` uses Node's built-in `node:sqlite` (`DatabaseSync`) at `~/.agentbay/agentbay.sqlite` by default and creates the parent directory as needed. It is AgentBay's own database; native rename and deletion operations can separately change client data after confirmation.<br>
+`AgentBayLedger` 使用 Node 内置的 `node:sqlite`（`DatabaseSync`），默认数据库为 `~/.agentbay/agentbay.sqlite`，并按需创建父目录。账本只属于 AgentBay。用户另行确认的原生改名与删除操作可以改变原客户端数据。
 
 | Table | 关键字段与索引 / Key fields and indexes | 用途 / Purpose |
 | --- | --- | --- |

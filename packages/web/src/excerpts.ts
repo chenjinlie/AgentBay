@@ -32,7 +32,7 @@ async function sample(item: ScanItem, roots: string[], tail: boolean): Promise<s
   } catch { return ''; }
 }
 
-function publicAnswer(line: string, tool: SessionRecord['toolId']): string {
+export function publicAnswer(line: string, tool: SessionRecord['toolId']): string {
   try {
     const row = JSON.parse(line);
     if (!['message', 'response_item', 'event_msg', 'PLANNER_RESPONSE', undefined].includes(row.type)) return '';

@@ -9,13 +9,16 @@ export async function detectStaleArchives(items: ScanItem[], ledger: AgentBayLed
     for (const item of queue) {
       delete item.staleArchive;
       if (item.isDirectoryGroup) continue;
-      const archived = ledger.latestArchiveSha(item.toolId, item.path);
+      delete item.copyUnavailable;
+      const archived = ledger.latestCopy(item.toolId, item.path);
       if (!archived) continue;
       try {
         await rejectSymlinkOrJunction(item.path);
-        if (await digest(item.path) !== archived) item.staleArchive = true;
+        if (await digest(item.path) !== archived.sha256) item.staleArchive = true;
+        await rejectSymlinkOrJunction(archived.archivedPath);
+        if (await digest(archived.archivedPath) !== archived.sha256) item.copyUnavailable = true;
       } catch {
-        // Files can disappear or become inaccessible during a scan. Leave freshness unknown.
+        item.copyUnavailable = true;
       }
     }
   }

@@ -10,3 +10,6 @@ export * from './handoff.js';
 export * from './renamer.js';
 export * from './staleness.js';
 export * from './outputs.js';
+export * from './archiveUndo.js';
+export { openIndex } from './nativeIndex.js';
+export * from './privacy.js';

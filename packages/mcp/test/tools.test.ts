@@ -58,3 +58,23 @@ test('rebuild requires explicit directories and keeps recovered paths scoped', t
   assert.deepEqual(listArchives(ledger, 'excluded'), []);
   assert.throws(() => lookupFile(ledger, ' ', 'private'), /projectId/);
 });
+
+test('MCP hides previously indexed paths and fails closed if the saved scope is corrupt', async t => {
+  const {ScopedLedger,savePrivacy,readPrivacy}=await import('@agentbay/core');
+  const home=mkdtempSync(join(tmpdir(),'ab-scope-'));
+  const ledger=new ScopedLedger(':memory:',readPrivacy(home));
+  t.after(()=>{ledger.close();rmSync(home,{recursive:true,force:true});});
+  const secret=join(home,'secret'), out=join(home,'out');
+  const entry={projectId:'old',toolId:'codex' as const,originalPath:join(secret,'hidden.md'),
+    archivedPath:join(out,'hidden.md'),archivedAt:new Date().toISOString(),sha256:'0'.repeat(64)};
+  ledger.recordArchiveManifest(entry);
+  assert.deepEqual(lookupFile(ledger,'old','hidden'),[entry]);
+  savePrivacy(home,[secret]);
+  ledger.changeScope(readPrivacy(home));
+  assert.deepEqual(lookupFile(ledger,'old','hidden'),[]);
+  assert.deepEqual(listArchives(ledger,'old'),[]);
+  assert.deepEqual(ledger.listAuthorizedProjects(),[]);
+  assert.throws(()=>rebuildProjectIndex(ledger,[secret]),/排除/);
+  writeFileSync(join(home,'.agentbay','privacy.json'),'{"version":1,"excluded":[]}');
+  assert.throws(()=>readPrivacy(home));
+});

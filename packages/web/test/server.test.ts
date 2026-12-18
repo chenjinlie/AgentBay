@@ -335,7 +335,9 @@ test('project target, verified archive, history and rescan', async t => {
       rules: [{ pattern: 'workspace/**', riskTier: 'confirm', category: 'artifact', description: 'Report' }],
     }));
   }
+  const opened: string[] = [];
   const { app } = createServer({
+    openFileFn: async file => { opened.push(file); },
     token, homeDir, rulesDir, rootOverrides, allowedArchiveRoots: [homeDir], ledgerDbPath: ':memory:',
   });
   t.after(async () => {
@@ -418,6 +420,23 @@ test('project target, verified archive, history and rescan', async t => {
   assert.deepEqual(card.todos, ['复审']);
   assert.equal(card.archivedFiles[0].name, 'report.md');
   assert.match(markdown, /report\.md/);
+  const itemUrl = '/api/items/' + second.items[0].itemId;
+  await api(itemUrl + '/open', {});
+  await rename(source, source + '.offline');
+  await api(itemUrl + '/open', {}, 404);
+  const missing = await api('/api/handoff', {sessionId:'workbuddy:'+sessionId});
+  assert.match(missing.markdown, /原件缺失.*report\.md/);
+  assert.equal(missing.card.originals[0].state, 'missing');
+  await api(itemUrl + '/archive-open', {reveal:true});
+  const copy = path.join(archiveTargetDir, 'report.md');
+  await writeFile(copy, 'edited');
+  await api(itemUrl + '/archive-open', {}, 409);
+  const altered = await api('/api/handoff', {sessionId});
+  assert.equal(altered.card.archivedFiles.length,0);
+  assert.deepEqual(altered.card.unavailableArchives,['report.md']);
+  assert.deepEqual(opened,[source,copy]);
+  await writeFile(copy,'report');
+  await rename(source+'.offline', source);
   await writeFile(source, 'edited report');
   const third = await api('/api/scan', {});
   assert.equal(third.items[0].staleArchive, true);
@@ -671,5 +690,105 @@ test('project materials include inputs, deep files and code, protect originals a
   await assert.rejects(readFile(path.join(deep, 'input.docx.archived.md')));
   const next = await api('/api/scan', {});
   assert.ok(!next.items.some((i: {displayPath: string}) => i.displayPath.includes('11_归档')));
-  assert.equal((await api(route + '/materials')).items.length, 3);
+  const before = await api(route + '/review', {});
+  await writeFile(path.join(dirPath,'追加材料.md'),'additional');
+  await api('/api/scan',{});
+  assert.equal((await api(route+'/review')).index.files,6);
+  const review = await api(route + '/review', {});
+  assert.equal(before.dir,review.dir);
+  assert.equal((await api(route+'/review')).index.files,7);
+  const catalog = JSON.parse(await readFile(path.join(review.dir, 'catalog.json'), 'utf8'));
+  assert.equal(catalog.materials.length, 7);
+  assert.equal(catalog.materials.filter((m:{kind:string}) => m.kind === 'archive').length, 3);
+  assert.doesNotMatch(JSON.stringify(catalog), /passwords|\.env/);
+  assert.equal((await api(route + '/materials')).items.length, 4);
+});
+test('cleanup refuses unarchived documents, equal-length edits and replay without calling trash', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'ab-review-'));
+  const root = path.join(homeDir, 'cx');
+  const {app} = createServer({token, homeDir, ledgerDbPath:':memory:',rootOverrides:{codex:root},
+    trashFn: async () => { calls++; throw Error('unexpected trash'); }});
+  let calls = 0;
+  t.after(async()=>{await app.close();await rm(homeDir,{recursive:true,force:true});});
+  for(const name of ['plans','cache']) await mkdir(path.join(root,name),{recursive:true});
+  const file = path.join(root,'cache','test.bin');
+  await writeFile(file,'AAAA');
+  await writeFile(path.join(root,'plans','report.md'),'report');
+  const post = (route:string,payload:object) => app.inject({url:'/api/'+route,method:'POST',headers,payload});
+  const scan = (await post('scan',{})).json();
+  const items = scan.items.filter((r:any)=>/report.md|test.bin/.test(r.displayPath));
+  assert.equal(items.length,2);
+  const plan=(await post('dry-run',{itemIds:items.map((r:any)=>r.itemId),allowConfirmItems:true})).json();
+  assert.deepEqual(plan.items.map((r:any)=>r.action).sort(),['skip','trash_clean']);
+  await writeFile(file,'BBBB');
+  const result=await post('clean',{planId:plan.planId,allowConfirmItems:true});
+  assert.equal(result.json().skippedCount,2);
+  assert.equal(calls,0);
+  assert.equal((await post('clean',{planId:plan.planId})).statusCode,409);
+  assert.equal(await readFile(file,'utf8'),'BBBB');
+});
+
+test('AI cleanup endpoint is retired',async t=>{
+  const {app}=createServer({token,ledgerDbPath:':memory:'});
+  t.after(()=>app.close());
+  assert.equal((await app.inject({url:'/api/ai/conversations',method:'POST',headers,payload:{ids:['demo']}})).statusCode,410);
+});
+
+
+test('duplicate scan is read-only and does not return file content or digests', async t=>{
+  const homeDir=await mkdtemp(path.join(await realpath(os.tmpdir()),'ab-dup-'));
+  const root=path.join(homeDir,'cx');
+  await mkdir(path.join(root,'plans'),{recursive:true});
+  for(const [name,body] of [['a','hello'],['b','hello'],['c','other']])
+    await writeFile(path.join(root,'plans',name+'.md'),body);
+  const {app}=createServer({token,homeDir,ledgerDbPath:':memory:',rootOverrides:{codex:root}});
+  t.after(async()=>{await app.close();await rm(homeDir,{recursive:true,force:true});});
+  const post=(url:string)=>app.inject({method:'POST',headers,url,payload:{}});
+  await post('/api/scan');
+  const result=await post('/api/duplicates');
+  assert.equal(result.statusCode,200,result.body);
+  assert.equal(result.json().groups.length,1);
+  assert.equal(result.json().groups[0].length,2);
+  assert.doesNotMatch(result.body,/hello|ab-dup-|[a-f0-9]{64}/);
+});
+
+test('missing rules cannot silently report an empty scan',async t=>{
+  const homeDir=await mkdtemp(path.join(await realpath(os.tmpdir()),'ab-rules-'));
+  const {app}=createServer({token,homeDir,ledgerDbPath:':memory:',rulesDir:path.join(homeDir,'missing')});
+  t.after(async()=>{await app.close();await rm(homeDir,{recursive:true,force:true});});
+  const result=await app.inject({method:'POST',headers,url:'/api/scan',payload:{}});
+  assert.equal(result.statusCode,503);
+  assert.match(result.body,/rules/);
+});
+
+test('exclusion changes revoke old scans, jobs, previews and archives; corrupt policy blocks access', async t=>{
+  const homeDir=await mkdtemp(path.join(await realpath(os.tmpdir()),'ab-policy-'));
+  const dirPath=path.join(homeDir,'project'), hidden=path.join(dirPath,'hidden'), target=path.join(homeDir,'out');
+  await mkdir(hidden,{recursive:true});await mkdir(target);
+  await writeFile(path.join(hidden,'hidden.md'),'secret');await writeFile(path.join(dirPath,'public.md'),'public');
+  const {app}=createServer({token,homeDir,ledgerDbPath:':memory:',allowedArchiveRoots:[homeDir]});
+  t.after(async()=>{await app.close();await rm(homeDir,{recursive:true,force:true});});
+  const api=async (url:string,payload?:object,status=200)=>{
+    const res=await app.inject({url:'/api/'+url,headers,payload,method:payload?'POST':'GET'});
+    assert.equal(res.statusCode,status,res.body);return res.json();
+  };
+  assert.equal((await api('privacy')).configured,false);
+  await api('privacy',{excluded:[]});
+  await api('scan-dirs',{dirPath});
+  const s=await api('scan',{});
+  const {itemId,projectId}=s.items.find((r:any)=>r.displayPath.endsWith('hidden.md'));
+  await api('archive',{projectId,itemIds:[itemId],targetDir:target});
+  assert.equal((await api('archives?projectId='+projectId)).archives.length,1);
+  await api('privacy',{excluded:[hidden],revision:(await api('privacy')).revision});
+  const after=await api('scan?reuse=1',{});
+  assert.doesNotMatch(JSON.stringify(after),/hidden.md/);
+  assert.match(JSON.stringify(after),/public.md/);
+  await api('items/'+itemId+'/preview',undefined,404);
+  assert.deepEqual((await api('archives?projectId='+projectId)).archives,[]);
+  await api('projects/'+projectId+'/review',{},403);
+  await api('ai/copy',{},403);
+  await api('archive',{projectId,itemIds:[itemId],targetDir:hidden},403);
+  await writeFile(path.join(homeDir,'.agentbay','privacy.json'),'{');
+  for(const url of ['search','archives','archive-jobs','conversations/copies'])await api(url,undefined,409);
+  await api('scan',{},409);
 });

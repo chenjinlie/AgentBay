@@ -4,7 +4,7 @@ const $ = id => document.getElementById(id);
 const aiTools = { antigravity: 'Antigravity', codex: 'Codex', workbuddy: 'WorkBuddy' };
 const tools = { ...aiTools, workspace: '本地项目' };
 const search = $('search'), drawer = $('drawer'), modal = $('modal'), viewer = $('viewer');
-const modes = { projects: '按项目看', sessions: '按对话看', clean: '清理垃圾' };
+const modes = { projects: '按项目看', sessions: '按对话看', clean: '存储管理' };
 const sessionKey = s => s.toolId + ':' + s.sessionId;
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const sessionName = s => [s.canonicalTitle, s.nativeTitle].map(name => name?.trim())
@@ -26,14 +26,17 @@ const formatTime = iso => {
 const filename = i => i.displayPath.split('/').at(-1);
 const count = list => list.reduce((sum, i) => sum + (i.fileCount ?? 1), 0);
 const size = list => list.reduce((sum, i) => sum + i.sizeBytes, 0);
-const pending = i => !i.archived && !i.staleArchive;
-const backup = i => /backup/i.test(i.category);
-const safe = i => i.riskTier === 'safe' && !backup(i) && !i.unarchivedWarning && !i.staleArchive;
-const available = i => !i.locked;
+const pending = i => AgentBayLogic.pending(i);
+const backup = i => AgentBayLogic.backup(i);
+const safe = i => AgentBayLogic.safe(i);
+const canReview = i => !i.locked && !i.isDirectoryGroup && i.riskTier !== 'protected' &&
+  !i.staleArchive && !i.copyUnavailable && ((safe(i) && !i.isWorkspaceFile) || i.archived);
+const available = i => !i.locked && (mode !== 'clean' || canReview(i));
 const selected = new Set(), drafts = new Map();
 let data, projects, sessions, docs, garbage, scope = '', mode = 'projects';
 let showTemporary = localStorage.getItem('showTemporaryProjects') === 'true';
 let onlyWithDocs = false, page = 0, busy = false;
+let fileDay = '', visibleFiles = new Set();
 let docType = 'doc', tool = '', statusFilter = '', order = 'size';
 let conflict = 'version', stub = false, selectionControls = [];
 
@@ -51,6 +54,7 @@ function el(tag, cls = '', ...children) {
     return node;
   }
   for (const child of children) {
+    if (child === false) continue;
     if (child instanceof Node) node.append(child);
     else if (child != null) node.append(document.createTextNode(String(child)));
   }
@@ -110,6 +114,7 @@ async function request(path, body, method = 'POST') {
   });
   const result = await response.json();
   if (!response.ok) {
+    if (response.status === 404 && path === 'archive-jobs') throw new Error('请在 AgentBay 托盘菜单中重启服务，加载任务中心。');
     const error = new Error(response.status === 401 ? '请重新从终端登录。' : result.error || '请求失败，请重试');
     error.status = response.status;
     throw error;
@@ -154,13 +159,7 @@ function fileGroup(item) {
 const isOutput = i => fileGroup(i) === 'doc';
 
 function isDocument(item) {
-  // External files can have names like tasks/report.md or extensions unknown to fileGroup.
-  if (item.toolId === 'workspace' || item.isWorkspaceFile) return true;
-  if (backup(item) || /^(state|cache|logs?|telemetry|database|config|settings|sessions|crashes|temp|runtime|plugins|identity)$/i.test(item.category)) return false;
-  if (/(^|\/)(\.system_generated|browser_sandbox|\.user_uploaded|file-history|blobs|node_modules|changes-detail|changes-index|artifact-index|tasks|conversations|archived_sessions|presence|modify_backup|__workbuddy_cli_[^/]*)(\/|$)/i.test(item.displayPath)) return false;
-  if (/(^|\/)workspace\/sessions(\/|$)/i.test(item.displayPath) && !isOutput(item)) return false;
-  if (/(^|\/)(step_\d+(_hud)?\.(json|txt|png)|.*\.metadata\.json|.*\.resolved(\.\d+)?|snapfile|\.modify_backup_meta|excluded_backup_roots\.json|permission\.json|center\.backup\.lock|.*\.(pb|bin|jsonl|lock|sqlite|db|wal|shm))$/i.test(item.displayPath)) return false;
-  return item.isDirectoryGroup || fileGroup(item) !== 'other' || /\.zip$/i.test(item.displayPath);
+  return AgentBayLogic.isDocument(item);
 }
 
 function indexData(snapshot) {
@@ -177,7 +176,7 @@ function indexData(snapshot) {
     const session = item.sessionId && sessions.get(sessionKey(item));
     if (session?.locked && item.toolId !== 'workbuddy') item.locked = true;
     if (item.riskTier === 'protected') continue;
-    if (safe(item)) { if (!item.locked) garbage.push(item); continue; }
+    if (safe(item)) { if (canReview(item)) garbage.push(item); continue; }
     if (!isDocument(item)) continue;
     docs.push(item);
     if (session) session.docs.push(item);
@@ -219,6 +218,7 @@ async function scan(reuse = false) {
   $('content').replaceChildren(...Array.from({length: 6}, () => box('skeleton')));
   try {
     indexData(await loadScan(reuse));
+    originalStates.clear();
     render();
   } catch (error) {
     data = null;
@@ -239,6 +239,7 @@ $('systemSettings').onclick = () => run(async () => {
 }, '正在读取模型配置…');
 
 function resetFilters() {
+  fileDay = '';
   docType = 'doc';
   tool = statusFilter = search.value = '';
   order = 'size';
@@ -319,7 +320,7 @@ function navigation() {
 const isMainSession = s => !s.isSubagent;
 const visibleSession = s => isMainSession(s) && (!tool || s.toolId === tool) && (!onlyWithDocs || s.docs.some(isOutput));
 const sessionDocs = () => [...sessions.values()].filter(visibleSession).flatMap(s => s.docs);
-const formattedTitle = /^\d{4}\|[^|]+\|.+$/;
+const formattedTitle = /^\d{4}[|｜][^|｜]+[|｜].+$/;
 const needsFormatting = s => !!(s.nativeTitle || s.suggestedTopic ||
     (s.canonicalTitle && s.canonicalTitle !== s.sessionId)) &&
   !formattedTitle.test((s.canonicalTitle || '').trim());
@@ -330,7 +331,7 @@ function render() {
   const session = scopedSession && isMainSession(scopedSession) ? scopedSession : null;
   const items = project?.docs || session?.docs || (mode === 'sessions' ? sessionDocs() : docs);
   $('title').textContent = project?.name || (session ? titleOf(session) : {
-    projects: '全部项目', sessions: '全部对话', clean: '清理垃圾', history: '会话治理与历史记录'
+    projects: '全部项目', sessions: '全部对话', clean: '存储管理', history: '会话治理与历史记录'
   }[mode]);
   $('title').title = $('title').textContent;
   $('summary').textContent = mode === 'clean' ? '只清理你确认的内容' : mode === 'history'
@@ -342,19 +343,35 @@ function render() {
     const label = project ? (project.isScanDir ? '本地项目' : '关联项目') + ' · ' +
       (project.sessionCount || 0) + ' 个对话' : '项目与文档';
     $('actions').append(box('line', el('h3', 'grow', label),
-      project && project.projectId !== 'unclaimed' ? button('归档全部项目资料', () => run(async () => {
-        const materials = await request('projects/' + encodeURIComponent(project.projectId) + '/materials');
-        collectOutputs(project, materials);
-      }, '正在读取项目资料…'), 'primary') : null,
-      project && project.projectId !== 'unclaimed' ? button('汇总项目产出', () => collectOutputs(project)) : null,
+      ...(project && project.projectId !== 'unclaimed' ? ['归档项目资料', '汇总项目产出'].map((label, index) =>
+        button(label, () => run(async () => {
+          const materials = await request('projects/' + encodeURIComponent(project.projectId) + '/materials');
+          collectOutputs(project, materials, index === 1);
+        }, '正在读取项目资料…'), index ? '' : 'primary')) : []),
       addDirectoryButton()));
+  }
+  if (mode === 'projects' && !scope) {
+    const all=[...sessions.values()].filter(isMainSession);
+    const counts=AgentBayLogic.organizeCounts(data.items);
+    const waiting=new Set(counts.waiting);
+    const prior=counts.legacy;
+    const changes=counts.changed;
+    const signals=Object.keys(aiTools).map(k=>tools[k]+' · '+toolState(k)).join('　');
+    $('actions').append(el('small','',signals),
+      el('small','','上次整理确认 '+(data.lastReview?formatTime(data.lastReview):'暂无')+
+        '　遗留 '+prior+' 份 · 新增 '+counts.added+' 份 · 其中变化或副本异常 '+changes+' 份'));
+    $('actions').append(box('line settings',
+      el('strong','grow','待整理 · '+waiting.size+' 份文件 · '+all.filter(needsFormatting).length+' 条标题待核对'),
+      button('开始整理',()=>run(()=>organize(all,waiting),'正在生成本地整理方案…'),'primary')));
   }
   if (mode === 'sessions' && !scope) {
     const visibleSessions = [...sessions.values()].filter(s => isMainSession(s) && visibleSession(s));
     const needsFormat = visibleSessions.filter(needsFormatting);
-    $('actions').append(renameActions(visibleSessions, needsFormat));
+    $('actions').append(renameActions(visibleSessions, needsFormat), conversationActions(visibleSessions));
   }
-  if (project) $('actions').append(settings(project));
+  if (project) $('actions').append(settings(project), conversationActions([...sessions.values()].filter(s => isMainSession(s) && s.projectIds.includes(project.projectId)), project));
+  if (project?.archiveTargetDir && project.projectId!=='unclaimed')
+    $('actions').append(button('核对归档版本',()=>run(()=>versionView(project),'正在核对原件和归档内容…')));
   if (session) $('actions').append(sessionActions(session));
   renderContent(items);
   search.oninput = () => { page = 0; renderContent(items); };
@@ -399,15 +416,16 @@ function updateSelection() {
   bar.replaceChildren(span('已选 ' + count(items) + ' 个文件' +
     ' · ' + bytes(size(items)), 'grow'), button('清空勾选', () => {
       selected.clear(); updateSelection();
-    }, 'plain'), button('移入回收站（删除）', () => trash(items), 'danger'));
+    }, 'plain'), button('预览回收', () => trash(items), 'danger', !items.some(canReview)));
   if (mode !== 'clean') bar.append(button('归档到项目', () => archive(items), 'primary'));
 }
 
 const statusOptions = {
   '': ['全部状态', () => true],
-  available: ['仅看可删除（未锁定）', available],
+  available: ['仅看可预览回收', canReview],
   pending: ['未归档', pending],
-  archived: ['已归档（可删原件）', i => i.archived && !i.staleArchive && !i.locked],
+  archived: ['已归档（回收前需核验）', i => i.archived && !i.copyUnavailable && !i.staleArchive && !i.locked],
+  missing: ['归档副本异常', i => i.copyUnavailable],
   stale: ['原文件已更新', i => i.staleArchive],
   locked: ['使用中', i => i.locked],
 };
@@ -420,12 +438,13 @@ const sortOptions = {
   name: ['按文件名', (a, b) => nameOrder.compare(filename(a), filename(b))],
 };
 function documents(items) {
-  const matches = items.filter(i => (!tool || tool === i.toolId) && statusOptions[statusFilter][1](i));
+  const matches = items.filter(i => AgentBayLogic.matchesDay(i.modifiedAt, fileDay) && (!tool || tool === i.toolId) && statusOptions[statusFilter][1](i));
   const groups = { doc: [], image: [], code: [], all: matches };
   for (const item of matches) groups[fileGroup(item)]?.push(item);
   const rows = groups[docType].sort(sortOptions[order][1]), limit = 100;
   page = Math.min(page, Math.max(0, Math.ceil(rows.length / limit) - 1));
   const current = rows.slice(page * limit, (page + 1) * limit);
+  visibleFiles = new Set(current.map(i=>i.itemId));
   const chips = box('chips');
   const labels = { doc: '文档', image: '图片媒体', code: '代码与数据', all: '全部类型' };
   for (const [id, name] of Object.entries(labels)) {
@@ -445,9 +464,14 @@ function documents(items) {
     render();
   };
   sort.onchange = () => { order = sort.value; page = 0; render(); };
-  const bar = box('line filter-bar', status, source, sort,
+  const date = field('修改日期',fileDay);
+  date.type='date';
+  date.setAttribute('aria-label','修改日期');
+  date.onchange=()=>{fileDay=date.value;page=0;render();};
+  const bar = box('line filter-bar', status, source, date, sort,
     button('重置筛选', () => { resetFilters(); render(); }, 'plain'),
-    el('label', '', selector(current, '全选本页'), '全选本页'));
+    el('label', '', selector(current, '全选本页'), '全选本页'),
+    ...(rows.length>limit ? [el('label','',selector(rows,'选择全部匹配项'),'选择全部匹配项（'+rows.length+'）')] : []));
   $('content').append(box('line tabs', chips, span('匹配 ' + count(rows) + ' 份 · ' + bytes(size(rows)))), bar,
     ...current.map(fileRow));
   if (!rows.length) $('content').append(empty(matches.length ? '此类型没有匹配的文件，可切换至「全部类型」' :
@@ -494,7 +518,7 @@ function fileRow(i) {
   const info = box('grow', box('line', el('strong', 'clip', name),
     i.isDirectoryGroup ? span('· ' + i.fileCount + ' 个文件') : null), subtitle);
   info.title = i.displayPath;
-  const status = i.locked ? ['使用中','muted'] : i.staleArchive ? ['原文件已更新','red'] :
+  const status = i.locked ? ['使用中','muted'] : i.copyUnavailable ? ['归档副本异常','red'] : i.staleArchive ? ['原文件已更新','red'] :
     i.archived ? ['已归档','green'] : ['未归档','orange'];
   const input = selector([i], name);
   const row = box('card line row', input, box('tile ' + type.kind, icon(type.kind)), info,
@@ -526,7 +550,7 @@ function popup(title, ...children) {
 function inspect(i) {
   const name = filename(i);
   const type = fileTypeInfo(i);
-  const status = i.locked ? ['使用中','muted'] : i.staleArchive ? ['原文件已更新','red'] :
+  const status = i.locked ? ['使用中','muted'] : i.copyUnavailable ? ['归档副本异常','red'] : i.staleArchive ? ['原文件已更新','red'] :
     i.archived ? ['已归档','green'] : ['未归档','orange'];
   const fail = message => { const box = drawer.querySelector('.error'); if (box) box.textContent = message; else notice(message); };
   const openLocal = reveal => request('items/' + encodeURIComponent(i.itemId) + '/open', { reveal })
@@ -550,7 +574,8 @@ function inspect(i) {
     box('line', h, button('打开所在文件夹', () => openLocal(true), 'top-action'), closeButton(drawer)),
     box('line meta', badge(i.toolId), span(status[0], 'badge ' + status[1])),
     card,
-    basic,
+    basic, el('small','',tools[i.toolId]+' · '+i.displayPath),
+    i.archived ? button('打开已核验的归档副本',()=>request('items/'+encodeURIComponent(i.itemId)+'/archive-open',{reveal:false}).catch(e=>fail(e.message))) : '' ,
     box('line',
       button('预览文件内容', () => openPreview(i), 'primary'),
       button('用本机软件打开', () => openLocal(false))),
@@ -558,7 +583,7 @@ function inspect(i) {
     box('grow'),
     box('line',
       button('归档此文档', () => archive([i]), '', i.locked),
-      button('删除（移入回收站）', () => trash([i]), 'danger', i.locked)));
+      button('预览回收', () => trash([i]), 'danger', !canReview(i))));
   drawer.showModal();
 }
 function openPreview(i) {
@@ -610,8 +635,8 @@ function applyCleanResult(r) {
   indexData(data);
   render();
 }
-function applyRenameResult(result) {
-  modal.close();
+function applyRenameResult(result, close=true) {
+  if (close) modal.close();
   const stored = new Map((data?.sessions || []).map(s => [sessionKey(s), s]));
   for (const row of result.results) {
     if (row.error !== undefined) continue;
@@ -630,10 +655,10 @@ function applyRenameResult(result) {
   render();
 }
 
-function trash(items) {
+function trash(items, keeper) {
   run(async () => {
     const allowConfirmItems = items.some(i => i.riskTier === 'confirm' || backup(i));
-    const plan = await request('dry-run', { itemIds: items.map(i => i.itemId), allowConfirmItems });
+    const plan = await request('dry-run', { itemIds: items.map(i => i.itemId), allowConfirmItems, keepId:keeper?.itemId });
     const byId = new Map(items.map(i => [i.itemId, i]));
     const accepted = plan.items.filter(e => e.action === 'trash_clean').map(e => byId.get(e.itemId));
     const details = box('details');
@@ -641,30 +666,48 @@ function trash(items) {
       const i = byId.get(entry.itemId);
       const warning = i.staleArchive ? '原文件已更新' : pending(i) && !safe(i) ? '尚未归档' : '';
       details.append(box('detail', box('', i.displayPath),
-        el('small', warning ? 'red' : '', [tools[i.toolId], entry.action === 'trash_clean' ? '移入回收站' : '跳过', warning,
+        el('small', warning ? 'red' : '', [tools[i.toolId], entry.action === 'trash_clean' ? '移入回收站' : '跳过', entry.reason, warning,
           i.fileCount && i.fileCount + ' 个文件', bytes(i.sizeBytes)].filter(Boolean).join(' · '))));
     }
-    popup('清理前确认', el('strong', '', '将移入系统回收站 ' + count(accepted) + ' 个文件 · ' +
+    popup('清理前确认', keeper && el('strong','','指定保留 · '+tools[keeper.toolId]+' · '+keeper.displayPath),
+      el('small','','涉及文件大小 '+bytes(size(items))+' · 预计可回收 '+bytes(size(accepted))+'。移入回收站后可从系统回收站恢复。'),
+      el('strong', '', '将移入系统回收站 ' + count(accepted) + ' 个文件 · ' +
       bytes(size(accepted)) + '，跳过 ' + (items.length - accepted.length) + ' 项'),
-      box('', '误删可从回收站找回。请先核对文件，尤其是没有归档的文档和备份。'), details,
-      box('line end', button('取消', () => modal.close()), button('确认移入回收站', () => run(async () => {
+      box('', '回收后原路径将失效。仍需原工具读写时请取消。预览有效期 2 分钟。'), details,
+      box('line end', button('取消', () => modal.close()), button('确认回收 '+count(accepted)+' 份文件', () => run(async () => {
+        if (accepted.some(i => !safe(i)) && !window.confirm('再次确认回收已核验的原件？原工具可能无法继续访问。')) return;
         const r = await request('clean', { planId: plan.planId, allowConfirmItems });
         notice('已移入回收站 ' + r.trashedCount + ' 项 · 跳过 ' + r.skippedCount + ' 项 · 失败 ' + r.failedCount + ' 项' +
           (r.failedCount ? '。请重新扫描并核对回收站后再操作。' : ''));
         applyCleanResult(r);
+        if (r.errors.length) popup('清理结果 · 请核对',el('small','','已回收 '+r.trashedCount+' · 未处理 '+r.skippedCount+' · 失败 '+r.failedCount),
+          box('details',...r.errors.map(msg=>{const [id,...rest]=msg.split(' ');return box('detail',byId.get(id)?.displayPath||id,' · '+rest.join(' '));})));
       }, '正在移入回收站…'), 'danger', !accepted.length)));
   }, '正在核对文件…');
+}
+
+function toolState(id) {
+  return ({available:'可用',missing:'未发现',denied:'无权限',partial:'部分可读',unsupported:'格式不支持'})[data.toolStatus?.[id]] || '状态未知';
+}
+
+function storageSummary() {
+  const stats = AgentBayLogic.storageStats(data.items);
+  const byDisk = new Map(stats.byDisk), byType = new Map(stats.byType);
+  const line=map=>[...map].map(([k,v])=>k+' '+bytes(v)).join('　');
+  return box('card',el('strong','','已扫描 '+bytes(stats.totalBytes)+' · 按路径去重 · '+stats.count+' 个路径'),
+    box('line',line(byDisk)),box('line',line(byType)),
+    el('small','','仅统计本次可读取范围。分类、大文件和重复组有重叠，不累计为可释放空间。'));
 }
 
 function cleanup() {
   const o = data.overview;
   const metric = (name, value) => box('grow', el('small', '', name), el('strong', '', value));
-  $('content').append(box('hero card', box('line', box('grow', '可安全清理',
+  $('content').append(box('hero card', box('line', box('grow', '可预览的缓存与日志',
     box('amount', (size(garbage) / 1024 ** 3).toFixed(2), span(' GB 缓存垃圾')),
     el('small', '', count(garbage) + ' 个文件 · ' + bytes(size(garbage)))),
-    button('一键清理全部安全垃圾', () => trash(garbage), 'primary', !garbage.length)),
+    button('预览所选缓存', () => {const batch=garbage.filter(i=>selected.has(i));if(batch.length)trash(batch);else notice('请先展开工具类别并勾选缓存');}, 'primary', !garbage.length)),
     box('line metrics', metric('已归档文档', o.archivedCount + ' 份'), metric('本次已移入回收站', bytes(o.trashedBytes)),
-      metric('实际释放空间', bytes(o.actualFreedBytes))), el('small', '', '清空系统回收站后才会释放空间。')));
+      metric('实际释放空间', '未测量')), el('small', '', '清空系统回收站后才会释放空间。')));
   const cards = box('cards');
   function section(name, list) {
     const rows = el('details');
@@ -684,14 +727,49 @@ function cleanup() {
   }
   for (const id of Object.keys(aiTools)) {
     const items = data.items.filter(i => i.toolId === id);
-    const caches = items.filter(safe);
+    const caches = items.filter(i => safe(i) && canReview(i));
     const history = items.filter(i => i.riskTier !== 'protected' && (backup(i) || i.riskTier === 'history'));
-    cards.append(box('card tool', box('line', span(tools[id][0], 'mark ' + id), el('h3', '', tools[id])),
-      section('可安全清理的缓存与日志', caches), section('备份与历史文件（需确认）', history),
+    cards.append(box('card tool', box('line', span(tools[id][0], 'mark ' + id), el('h3', '', tools[id]), span(toolState(id) + (items.length?' · '+bytes(size(items)):''))),
+      section('可安全清理的缓存与日志', caches), section('备份与历史文件（有效归档才可选）', history),
       el('small', '', '🛡 已自动保护 ' + items.filter(i => i.riskTier === 'protected').length +
         ' 项账号、记忆与核心数据库（禁止清理）')));
   }
-  $('content').append(cards);
+  $('content').append(storageSummary(),cards,button('按保留期限查看对话',retentionView),button('检查重复成果',()=>run(async()=>{
+    const {groups,skipped}=await request('duplicates',{});
+    const byId=new Map(data.items.map(i=>[i.itemId,i]));
+    const results=box('details');
+    for(const [n,ids] of groups.entries()){
+      results.append(el('strong','','第 '+(n+1)+' 组 · '+ids.length+' 份'));
+      const group=ids.map(id=>byId.get(id)).filter(Boolean);
+      const chosen=new Set();
+      const keeper=select([['','指定保留文件'],...group.map(i=>[i.itemId,tools[i.toolId]+' · '+i.displayPath])],'','指定保留文件');
+      const preview=button('预览回收所选副本',()=>trash([...chosen],byId.get(keeper.value)),'',true);
+      const controls=[];
+      function refresh() {
+        for(const [item,toggle] of controls) {
+          const keep=item.itemId===keeper.value;
+          toggle.disabled=keep||!canReview(item);
+          if (keep) { chosen.delete(item);toggle.checked=false; }
+        }
+        preview.disabled=!keeper.value||!chosen.size;
+      }
+      for(const item of group) {
+        const toggle=check(item.displayPath,false,on=>{if(on)chosen.add(item);else chosen.delete(item);refresh();},!canReview(item));
+        controls.push([item,toggle]);
+        const refs=item.projectIds.map(id=>projects.get(id)?.name).filter(Boolean);
+        results.append(el('label','line detail',toggle,box('grow',tools[item.toolId]+' · '+item.displayPath,
+          el('small','',bytes(item.sizeBytes)+' · '+refs.join('、')+' · '+(canReview(item)?'已归档，回收前复核':'不可回收')))));
+      }
+      keeper.onchange=refresh;
+      results.append(box('line',keeper,preview));
+    }
+    popup('重复成果 · '+groups.length+' 组',el('small','','仅核对可读的成果文件。无法核实 '+skipped+' 份。内容相同不代表可以删除。'),results);
+  },'正在本地核对同大小文件的内容…')));
+  const largest = docs.filter(i => !i.isDirectoryGroup).sort((a,b)=>b.sizeBytes-a.sizeBytes).slice(0,10);
+  const large = box('card',el('h3','','成果文件占用前 10'));
+  for(const i of largest) large.append(box('line detail',span(tools[i.toolId]),span(i.displayPath,'grow clip'),
+    span(bytes(i.sizeBytes)),button('查看',()=>inspect(i),'plain')));
+  if(largest.length) $('content').append(large);
 }
 
 function addDirectoryButton() {
@@ -727,7 +805,8 @@ function archiveOptions() {
   options.onchange = () => { conflict = options.value; };
   return box('line options', options, el('label', '', check('原处留搬家纸条', stub, v => { stub = v; }), '原处留搬家纸条'));
 }
-async function saveTarget(project, value) {
+async function saveTarget(project, value, confirmed=false) {
+  if(!confirmed && value!==project.archiveTargetDir && !window.confirm('保存项目归档位置 '+value+'？只影响后续写入。明文档案可能含敏感信息，请核对同步和共享范围。')) throw Error('已取消位置变更');
   const saved = await request('projects/' + encodeURIComponent(project.projectId) + '/target', { archiveTargetDir: value });
   project.archiveTargetDir = saved.archiveTargetDir;
   delete project.draft;
@@ -737,6 +816,14 @@ function settings(p) {
   path.className = 'grow';
   path.oninput = () => { p.draft = path.value; };
   return box('line card settings', el('strong', '', '归档文件夹'), path,
+    button('从归档根目录生成',()=>run(async()=>{
+      const preview=await request('projects/'+encodeURIComponent(p.projectId)+'/library',{archiveTargetDir:path.value.trim()});
+      if (!window.confirm('项目目录将设为 '+preview.archiveTargetDir+'，所在磁盘可用 '+bytes(preview.free)+
+        '。确认执行归档时才创建文件夹，已有档案不会移动。问答以明文保存，请检查同步和共享范围。')) return;
+      await saveTarget(p,preview.archiveTargetDir,true);
+      path.value=p.archiveTargetDir;
+      notice('项目归档位置已保存');
+    })),
     button('保存位置', () => run(async () => {
       await saveTarget(p, path.value.trim());
       path.value = p.archiveTargetDir;
@@ -855,6 +942,8 @@ async function modelSuggestions(task, ids, projectId) {
 }
 
 
+const adviceLabels = { keep: '建议归档', review: '需复核', skip: '建议暂缓' };
+
 function downloadMaterialReport(project, records) {
   const escape = value => String(value ?? '').replace(/[\r\n\t]+/g, ' ')
     .replace(/[\\`*_{}[\]()<>#+.!|~&=-]/g, '\\$&');
@@ -866,7 +955,7 @@ function downloadMaterialReport(project, records) {
       '- 来源工具 · ' + escape(tools[item.toolId]) + ' · 修改时间 ' + formatTime(item.modifiedAt),
       '- 分析模型 · ' + escape(model) + ' · 分析时间 ' + time);
     if (result.error) lines.push('- 分析失败 · ' + escape(result.error));
-    else lines.push('- 来源判断 · ' + escape(result.origin), '- 时效性 · ' + escape(result.freshness),
+    else lines.push('- 归档建议 · ' + (adviceLabels[result.decision] || '需复核'), '- 类型 · ' + escape(result.category), '- 来源判断 · ' + escape(result.origin), '- 时效性 · ' + escape(result.freshness),
       '- 资料价值 · ' + escape(result.value), '- 依据 · ' + escape(result.reason));
     lines.push('');
   }
@@ -877,7 +966,7 @@ function downloadMaterialReport(project, records) {
   setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
 
-function materialAnalysis(project, chosen, recommendations, status, show) {
+function materialAnalysis(project, candidates, chosen, recommendations, status, show, decisions, others) {
   const records = new Map();
   let cancelled = false;
   const cancel = () => {
@@ -889,9 +978,21 @@ function materialAnalysis(project, chosen, recommendations, status, show) {
   const stop = button('停止后续批次', cancel);
   stop.hidden = true;
   const save = button('下载分析 Markdown', () => downloadMaterialReport(project, records), '', true);
-  const start = button('AI 分析所选资料', async () => {
-    const items = [...chosen].sort((a, b) => filename(a).localeCompare(filename(b), 'zh-CN', { numeric: true }));
-    if (!items.length) { status.textContent = '请先勾选资料。'; return; }
+  const apply = button('采用文档建议', () => {
+    for (const item of candidates) {
+      const decision = decisions.get(item.itemId);
+      if (decision === 'keep') chosen.add(item);
+      if (decision === 'skip') chosen.delete(item);
+    }
+    status.textContent = '已选中建议归档的文档，取消了建议暂缓的文档。其余勾选不变，请核对后提交。';
+    show();
+  });
+  apply.hidden = true;
+  const scope = select([['docs','待归档文档 · '+candidates.length],['other','非文档元数据 · '+others.length],['all','全部待归档资料 · '+(candidates.length+others.length)]],
+    candidates.length ? 'docs' : 'other','AI 分析范围');
+  const start = button('AI 分析', async () => {
+    const items = (scope.value==='docs' ? [...candidates] : scope.value==='other' ? [...others] : [...candidates,...others]).sort((a, b) => filename(a).localeCompare(filename(b), 'zh-CN', { numeric: true }));
+    if (!items.length) { status.textContent='该范围没有待分析资料'; return; }
     start.disabled = true;
     cancelled = false;
     let done = 0, failed = 0;
@@ -899,8 +1000,12 @@ function materialAnalysis(project, chosen, recommendations, status, show) {
       const config = await request('ai?task=archive');
       if (cancelled || !modal.open) return;
       if (!config.origin) throw new Error('请先在左下角「系统设置」中完成大模型配置。');
-      if (!window.confirm('将发送所选 ' + items.length + ' 份资料的文件名、大小、修改时间、来源线索及可读文本片段（每份最多 750 字）到 ' +
+      if (!window.confirm('将分析「' + scope.selectedOptions[0].textContent + '」共 ' + items.length + ' 份资料，与当前勾选无关。发送文档的文件名、大小、修改时间、来源线索及可读文本片段（每份最多 750 字）到 ' +
           config.origin + ' 的归档模型 ' + config.model + '。Office 和 PDF 只发送元数据。可能涉及敏感信息和费用。分析不会改变勾选或删除原件。是否继续？')) return;
+      records.clear(); decisions.clear(); recommendations.clear();
+      apply.hidden = true;
+      save.hidden = save.disabled = true;
+      show();
       stop.hidden = stop.disabled = false;
       for (let offset = 0; offset < items.length && !cancelled && modal.open; offset += 20) {
         const batch = items.slice(offset, offset + 20);
@@ -911,12 +1016,13 @@ function materialAnalysis(project, chosen, recommendations, status, show) {
         for (const item of batch) {
           const result = byId.get(item.itemId) ?? { error: '未返回分析结果' };
           if (result.error) failed++;
+          else decisions.set(item.itemId, result.decision || 'review');
           records.set(item.itemId, { item, result, model: config.model, time: formatTime(new Date()) });
           recommendations.set(item.itemId, result.error ? '分析失败 · ' + result.error :
-            [result.category, '来源判断 ' + result.origin, '时效性 ' + result.freshness, '资料价值 ' + result.value, result.reason].join(' · '));
+            [adviceLabels[result.decision] || '需复核', result.category, '来源判断 ' + result.origin, '时效性 ' + result.freshness, '资料价值 ' + result.value, result.reason].join(' · '));
         }
         done += batch.length;
-        save.disabled = false;
+        save.hidden = save.disabled = false;
       }
       status.textContent = (cancelled ? '已停止' : '已完成') + ' · 已处理 ' + done + ' / ' + items.length +
         ' 份 · 失败 ' + failed + ' 份。勾选不变，可在归档前下载分析记录。';
@@ -925,65 +1031,86 @@ function materialAnalysis(project, chosen, recommendations, status, show) {
     } finally {
       start.disabled = false;
       stop.hidden = true;
-      if (done && modal.open) show();
+      if (done && modal.open) {
+        const counts = { keep: 0, skip: 0, review: 0 };
+        for (const decision of decisions.values()) counts[decision]++;
+        status.textContent += ' 建议归档 ' + counts.keep + ' · 需复核 ' + counts.review + ' · 建议暂缓 ' + counts.skip;
+        apply.hidden = !candidates.some(i=>['keep','skip'].includes(decisions.get(i.itemId)));
+        show();
+      }
     }
   });
-  return { controls: box('line', start, stop, save), cancel };
+  save.hidden = true;
+  return { controls: box('line settings', scope, start, stop, apply, save), cancel };
 }
 
-function collectOutputs(project, materials) {
-  const title = materials ? '归档全部项目资料' : '汇总项目产出';
-  const groups = materials ? { all: materials.items } : { output: [], review: [], source: [], archived: [] };
-  if (!materials) for (const item of data.items) {
-    if (!item.projectIds?.includes(project.projectId) || item.output.kind === 'excluded') continue;
-    const kind = item.archived && !item.staleArchive ? 'archived' :
-      item.output.kind === 'output' && item.projectIds.length > 1 ? 'review' : item.output.kind;
+function collectOutputs(project, materials, outputsOnly = false) {
+  const title = outputsOnly ? '汇总项目产出' : '归档项目资料';
+  const groups = { doc: [], code: [], image: [], other: [], all: materials.items };
+  const labels = { doc: '文档', code: '代码与配置', image: '图片与媒体', other: '其他文件', all: '所有类型' };
+  const archived = item => item.archived && !item.copyUnavailable && !item.staleArchive;
+  const suggested = item => item.output.kind === 'output' && item.projectIds.length === 1;
+  for (const item of materials.items) {
+    const kind = item.output.kind === 'source' ? 'code' :
+      /\.(rtf|od[stp]|wps|et|dps|xlsm|docm|pptm)$/i.test(item.displayPath) ? 'doc' :
+      /\.(mp[34]|wav|mov|webm|avi|m4a|flac|bmp|tiff?|heic)$/i.test(item.displayPath) ? 'image' : fileGroup(item);
     groups[kind].push(item);
   }
-  const recommendations = new Map();
-  const aiStatus = el('small');
-  const analyse = button('AI 归档建议', () => run(async () => {
-    const ids = [...chosen].filter(i => ['output','review'].includes(i.output.kind)).map(i => i.itemId);
-    const rows = await modelSuggestions('archive', ids, project.projectId);
-    if (!rows) return;
-    const names = { keep: '建议归档', review: '建议复核', skip: '建议暂缓' };
-    let valid = 0;
-    for (const row of rows.values()) {
-      if (row.decision) valid++;
-      recommendations.set(row.id, row.decision ? names[row.decision] + ' · ' + row.reason :
-        row.failed ? '模型请求失败' : '无可用文本');
-    }
-    aiStatus.textContent = '已获得 ' + valid + ' 条建议，勾选保持不变。请核对后复制。';
-    show();
-  }));
-  const defaults = (materials ? groups.all : groups.output).filter(available);
+  const candidates = groups.doc.filter(i => available(i) && !archived(i));
+  const defaults = candidates.filter(i => !outputsOnly || suggested(i));
   const chosen = new Set(defaults);
-  const analysis = materials && materialAnalysis(project, chosen, recommendations, aiStatus, show);
+  const recommendations = new Map(), decisions = new Map();
+  const aiStatus = el('small', '', candidates.length
+    ? '手动发起后仅提供归档建议，不参与清理。'
+    : '没有待归档文档。可分析非文档的文件名和来源线索，仅供复核。');
+  const others = [...groups.code,...groups.image,...groups.other].filter(i=>available(i)&&!archived(i));
+  const analysis = materialAnalysis(project, candidates, chosen, recommendations, aiStatus, show, decisions, others);
   const target = field('项目归档文件夹', project.draft ?? project.archiveTargetDir ?? '');
-  const labels = { all: '全部资料', output: '建议汇总', review: '待确认', source: '代码与工程文件', archived: '已归档' };
   const tabs = select(Object.entries(groups).map(([k, list]) => [k, labels[k] + ' · ' + list.length]),
-    Object.keys(groups).find(k => groups[k].length) || (materials ? 'all' : 'output'), '文件分类');
+    groups.doc.length ? 'doc' : 'all', '文件分类');
+  const filter = select([['all','全部状态'], ['new','新增或更新'], ['archived','已归档'], ['selected','已勾选'],
+    ...(outputsOnly ? [['output','明确产出'], ['reviewSource','来源待确认']] : []),
+    ...Object.entries(adviceLabels).map(([k,v]) => [k, 'AI · ' + v])], 'all', '文件状态');
+  function visible() {
+    return groups[tabs.value].filter(i => {
+      switch (filter.value) {
+        case 'all': return true;
+        case 'selected': return chosen.has(i);
+        case 'new': return !archived(i);
+        case 'archived': return archived(i);
+        case 'output': return suggested(i);
+        case 'reviewSource': return !suggested(i);
+        default: return decisions.get(i.itemId) === filter.value;
+      }
+    });
+  }
+  const selectVisible = button('全选当前结果', () => {
+    visible().filter(available).forEach(i => chosen.add(i)); show();
+  });
   const list = box('details'), total = el('strong', 'grow');
   const confirm = button('确认复制', () => run(async () => {
     const value = target.value.trim();
     if (!value || !chosen.size) throw new Error('请选择文件并填写项目归档文件夹');
     analysis?.cancel();
+    const hidden=[...chosen].filter(i=>!visible().includes(i)).length;
+    if(hidden) {tabs.value='all';filter.value='selected';show();throw Error('有 '+hidden+' 份勾选在筛选外，已列出全部勾选，请再次核对。');}
     if (value !== project.archiveTargetDir) await saveTarget(project, value);
-    const r = await request('archive', {
+    await queueArchive({
       projectId: project.projectId, itemIds: [...chosen].map(i => i.itemId),
-      ...(materials ? { projectMaterials: true } : {}),
+      projectMaterials: true, classify: true, expectedTarget:project.archiveTargetDir,
       onConflict: 'version', writeRedirectStub: false, trashSourceAfterVerify: false
     });
-    notice((materials ? '已归档 ' : '已汇总 ') + r.archivedCount + ' 份 · 跳过 ' + (r.skippedDedupeCount + r.skippedConflictCount) +
-      ' 份 · 失败 ' + r.failedCount + ' 份，原件保留');
-    await scan();
-  }, '正在复制并校验项目文件…'), 'primary');
+  }, '正在提交归档任务…'), 'primary');
   function update() {
-    total.textContent = '已选 ' + chosen.size + ' 份 · ' + bytes(size([...chosen]));
+    const counts = ['doc','code','image','other'].map(k => [labels[k], groups[k].filter(i => chosen.has(i)).length]);
+    total.textContent = '已选 ' + chosen.size + ' 份 · ' + bytes(size([...chosen])) + '  ' +
+      counts.filter(([,n]) => n).map(([label,n]) => label + ' ' + n).join(' / ');
     confirm.disabled = !chosen.size || !target.value.trim();
   }
   function show() {
-    const rows = groups[tabs.value];
+    const rows = visible();
+    selectVisible.disabled = !rows.length;
+    selectVisible.textContent = '全选当前结果（' + rows.length + '）';
     list.replaceChildren();
     if (!rows.length) list.append(empty('当前分类没有文件'));
     let offset = 0;
@@ -993,7 +1120,7 @@ function collectOutputs(project, materials) {
           if (yes) chosen.add(item); else chosen.delete(item);
           update();
         }, item.locked);
-        const reason = [tools[item.toolId], materials ? item.archived && !item.staleArchive && '已归档' : item.output.reason, item.projectIds.length > 1 && '关联多个项目',
+        const reason = [tools[item.toolId], archived(item) && '已归档', item.output.reason, item.projectIds.length > 1 && '关联多个项目',
           item.staleArchive && '原件已更新', item.locked && '使用中', bytes(item.sizeBytes)].filter(Boolean).join(' · ');
         list.append(el('label', 'line detail', toggle, box('grow', item.displayPath, el('small', '', reason),
           recommendations.has(item.itemId) ? el('strong', '', recommendations.get(item.itemId)) : null)));
@@ -1009,18 +1136,19 @@ function collectOutputs(project, materials) {
     update();
   }
   tabs.onchange = show;
+  filter.onchange = () => { if (['keep','review','skip'].includes(filter.value)) tabs.value='all'; show(); };
   target.oninput = update;
   show();
   popup(title + ' · ' + project.name,
-    el('small', '', materials
-      ? '已跨页选中当前项目可归档的关联文件和已添加本地目录中的资料，包含原始文件和 AI 产出，不受列表筛选影响。'
-      : '覆盖当前项目全部分页。只预选来源明确的新产出和更新版本，其他文件可手选。'),
+    el('strong','',title+'，共 '+materials.items.length+' 项，其中 '+materials.items.filter(i=>!visibleFiles.has(i.itemId)).length+' 项未在当前列表显示'),
+    el('small', '', outputsOnly
+      ? '默认只选来源明确的新增或更新文档。AI 同时分析来源待确认的文档。'
+      : '默认选择新增或更新的文档，包含原始资料和 AI 产出。切换分类保留勾选。'),
     ...(materials && !project.isScanDir ? [el('small', '', '还有未关联的文件？请先通过「添加本地项目目录」补充资料。')] : []),
     ...(materials?.truncated ? [el('strong', 'orange', '扫描已达 5,000 份上限或部分目录无法读取，本次仅含已扫描资料。')] : []),
-    box('line settings', materials ? null : tabs, button(materials ? '全选' : '只选建议项', () => {
-      chosen.clear(); defaults.forEach(i => chosen.add(i)); show();
-    }), button('清空选择', () => { chosen.clear(); show(); }), materials ? analysis.controls : analyse), aiStatus, list,
-    el('small', '', '保存为此项目的归档文件夹。同名保留版本，原文件不变，不写入跳转说明。'), target,
+    box('line settings', tabs, filter, selectVisible, button('清空全部', () => { chosen.clear(); show(); })),
+    ...(candidates.length || others.length ? [analysis.controls] : []), aiStatus, list,
+    el('small', '', '按文件类型分目录复制，保留原件。同名不同内容保留版本，不写入跳转说明。'), target,
     box('line', total, confirm));
 }
 
@@ -1037,15 +1165,16 @@ function archive(items) {
     path.value = p?.draft ?? p?.archiveTargetDir ?? '';
   };
   const archiveMode = select([
+    ['classified','按文件类型分目录归档'],
     ['direct', '单文档直接归档（适合 MD / HTML / Office / PDF）'],
     ['folder', '按子目录整批归档（适合代码 / JSON 打包）'],
-  ], outputs.length ? 'direct' : 'folder', '归档方式');
+  ], 'classified', '归档方式');
   const today = formatTime(new Date()).slice(0, 10).replaceAll('-', '');
   const folder = field('归档子目录名', '归档_' + today);
   archiveMode.onchange = () => { folder.hidden = archiveMode.value !== 'folder'; };
   archiveMode.onchange();
   const keepOnlyDocs = '仅归档文档（跳过代码/JSON与图片）';
-  const autoTrash = '归档校验通过后自动将原文件移入回收站';
+  const autoTrash = '校验后同盘暂存原件，7 天后移入系统回收站';
   const trashSource = check(autoTrash, false, updateConfirm);
   const confirm = button('', () => run(async () => {
     const p = projects.get(picker.value);
@@ -1055,21 +1184,16 @@ function archive(items) {
       throw new Error('请输入一个有效的子目录名，不要包含路径。');
     }
     if (trashSource.checked) {
-      if (!window.confirm('归档校验后将把本次新复制的原件移入回收站（最多 ' + count(batch) + ' 份）。确定继续？')) return;
-      $('progress').textContent = '正在归档、校验并回收原件，处理期间请勿重复提交或重启服务…';
+      if (!window.confirm('校验后将把本次新复制的单文件原件移出原位置，同盘暂存 7 天后移入系统回收站（最多 ' + count(batch) + ' 份）。确定继续？')) return;
+      $('progress').textContent = '正在提交归档与暂存任务…';
     }
     if (path.value.trim() !== p.archiveTargetDir) await saveTarget(p, path.value.trim());
     const targetDir = subdir ? p.archiveTargetDir.replace(/[\\/]+$/, '') + '/' + subdir : p.archiveTargetDir;
-    const r = await request('archive', { itemIds: batch.map(i => i.itemId), projectId: p.projectId,
-      targetDir, onConflict: conflict, writeRedirectStub: stub, trashSourceAfterVerify: trashSource.checked });
-    notice('已归档 ' + r.archivedCount + ' 份 · 跳过 ' + (r.skippedConflictCount + r.skippedDedupeCount) +
-      ' 份 · 失败 ' + r.failedCount + ' 份 · 原文件移入回收站 ' + r.trashedSourceCount + ' 份' +
-      (r.trashFailedCount ? ' · 移入失败 ' + r.trashFailedCount + ' 份' : ''),
-      r.handoffNoticeText && copyButton('复制告知对话文本', r.handoffNoticeText));
-    await scan(r.refreshed === true);
-  }, '正在复制并校验文件…'), 'primary');
+    await queueArchive({ itemIds: batch.map(i => i.itemId), projectId: p.projectId,
+      targetDir, classify:archiveMode.value==='classified', onConflict: conflict, writeRedirectStub: stub, trashSourceAfterVerify: trashSource.checked });
+  }, '正在提交归档任务…'), 'primary');
   function updateConfirm() {
-    confirm.textContent = '确认归档 ' + count(batch) + ' 份' + (trashSource.checked ? '，校验后回收原件' : '，保留原件');
+    confirm.textContent = '确认归档 ' + count(batch) + ' 份' + (trashSource.checked ? '，校验后暂存原件' : '，保留原件');
   }
   function updateBatch(onlyDocs) {
     batch = onlyDocs ? outputs : items;
@@ -1091,7 +1215,7 @@ function archive(items) {
     ...(outputs.length && others ? [el('label', '', check(keepOnlyDocs, false, updateBatch), keepOnlyDocs)] : []),
     warning, picker, path, el('small', '', '此位置将保存为项目归档文件夹。'),
     archiveMode, folder, archiveOptions(), el('label', '', trashSource, autoTrash),
-    el('small', '', '仅回收本次成功复制并校验的单个文件。跳过、失败、使用中或成组目录的原件将保留。'), confirm);
+    el('small', '', '仅暂存本次新复制并校验的单个文件。跳过、失败、使用中的原件均保留。目录组只复制，不支持自动撤销。撤销时不自动删除搬家纸条。'), confirm);
 }
 function copyButton(label, value) {
   const b = button(label, async () => {
@@ -1102,7 +1226,7 @@ function copyButton(label, value) {
 }
 
 function sessionActions(s) {
-  return box('line shortcuts', button('重命名对话', () => rename([s])), button('生成续聊包', () => handoff(s), 'primary'));
+  return box('line shortcuts', button('整理对话', () => sessionCleanup([s])), button('重命名对话', () => rename([s])), button('生成续聊包', () => handoff(s), 'primary'));
 }
 const renameTemplate = '{MMDD}|{type}|{topic}';
 function renameActions(visibleSessions, needsFormat) {
@@ -1130,7 +1254,7 @@ function previewRename(list, options) {
     const controls = [];
     let preChecked = 0;
     for (const row of rows) {
-      const preselected = !!(row.hasRealTopic && row.proposedTitle &&
+      const preselected = !!(!row.needsConfirmation && row.hasRealTopic && row.proposedTitle &&
         row.proposedTitle !== row.currentCanonicalTitle);
       if (preselected) preChecked++;
       const current = sessions.get(sessionKey(row));
@@ -1152,7 +1276,7 @@ function previewRename(list, options) {
         box('grow rename-field',
           box('line rename-title', span(oldTitle, 'clip rename-old'), span('→', 'muted'), input),
           el('small', '', tools[row.toolId] + ' · ' + (row.willNativeRename ? '将同步写入原工具' : '仅在本机显示')),
-          row.hasRealTopic ? null : el('small', 'orange rename-hint', '无自动摘要（请手填新名称后勾选）'))));
+          row.needsConfirmation || !row.hasRealTopic ? el('small', 'orange rename-hint', '日期或主题待确认，请核对后勾选') : null)));
     }
     const summary = box('line rename-summary',
       span('已预勾选 ' + preChecked + ' 个', 'badge green'),
@@ -1175,7 +1299,7 @@ function previewRename(list, options) {
     }));
     popup('确认新名称', summary, box('line', generate, aiStatus), details, button('应用改名', () => run(async () => {
       const items = controls.filter(control => control.checked).map(control => ({
-        toolId: control.row.toolId,
+        toolId: control.row.toolId, willNativeRename:control.row.willNativeRename,
         sessionId: control.row.sessionId,
         newTitle: control.input.value.trim(),
       }));
@@ -1184,7 +1308,7 @@ function previewRename(list, options) {
       const result = await request('rename/apply', { items });
       applyRenameResult(result);
       const reasons = [...new Set(result.results.filter(row => row.error).map(row => tools[row.toolId] + ' ' + row.error))];
-      notice(['已同步 ' + result.nativeRenamed + ' 个 · 本机改名 ' + result.localAliased + ' 个 · 失败 ' + result.failed + ' 个',
+      notice(['已同步 ' + result.nativeRenamed + ' 个 · 本机改名 ' + result.localAliased + ' 个 · 失败 ' + result.failed + ' 个 · 未验证 '+(result.unverified||0)+' 个',
         ...reasons].join(' · '));
     }), 'primary', !rows.length));
   }, '正在生成改名预览…');
@@ -1197,19 +1321,19 @@ function handoff(s) {
   for (const input of fields) input.oninput = () => drafts.set(key, fields.map(f => f.value));
   const lines = input => input.value.split('\n').map(v => v.trim()).filter(Boolean);
   popup('生成续聊包', box('', titleOf(s)), ...fields, button('生成', () => run(async () => {
-    const r = await request('handoff', { sessionId: s.sessionId, summary: fields[0].value.trim() || undefined,
+    const r = await request('handoff', { sessionId: sessionKey(s), summary: fields[0].value.trim() || undefined,
       decisions: lines(fields[1]), todos: lines(fields[2]) });
     popup('续聊包', el('pre', '', r.markdown), copyButton('复制续聊包', r.markdown));
   }), 'primary'));
 }
 
 function historyView(list) {
-  $('content').append(box('line tabs', el('h2', 'grow', '对话管理'),
+  $('content').append(conversationActions(list), box('line tabs', el('h2', 'grow', '对话管理'),
     button('批量重命名', () => rename(list, true), '', !list.length),
     button('查看操作与归档历史', () => run(records))));
   for (const s of list) $('content').append(box('line card row', badge(s.toolId),
     box('grow', el('strong', 'clip', titleOf(s)), el('small', '', (s.isLocalAlias ? '本机别名 · ' : '') +
-      new Date(s.updatedAt).toLocaleDateString() + ' · ' + count(s.docs) + ' 个文件')), sessionActions(s)));
+      '创建 '+formatTime(s.createdAt)+' · 活跃 '+formatTime(s.updatedAt) + ' · ' + count(s.docs) + ' 个文件')), sessionActions(s)));
   if (!list.length) $('content').append(empty('没有匹配的对话'));
 }
 async function records() {
@@ -1230,4 +1354,224 @@ async function records() {
   await load();
   popup('操作与归档历史', picker, details);
 }
-run(scan, '正在扫描本机文档…');
+
+const center = $('jobCenter');
+const jobStates = {
+  queued: '等待中', running: '归档中', paused: '已暂停', cancelled: '已取消', completed: '已完成',
+  failed: '失败', partial: '部分完成', undoing: '撤销中', undone: '已撤销',
+};
+const fileStates = { ...jobStates, pending: '待处理', copied: '已复制', staged: '原件已暂存',
+  skipped: '已跳过', retired: '旧版已回收', retiring: '旧版待复核', expired: '暂存已到期', unconfirmed: '回收待核对' };
+const activeJob = job => ['queued', 'running', 'undoing'].includes(job.status);
+const jobs = new Map(), jobChanges = new Map(), originalStates = new Map();
+let pollTimer, pollGeneration = 0;
+const jobActions = new Set();
+
+function scheduleJobs(ms) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(refreshJobs, ms);
+}
+
+async function queueArchive(body) {
+  const { job } = await request('archive-jobs', body);
+  modal.close();
+  selected.clear();
+  updateSelection();
+  notice('归档任务已提交 · ' + job.total + ' 项，后台处理中', button('查看进度', openJobs));
+  pollGeneration++;
+  jobs.set(job.id, job);
+  if (!activeJob(job)) jobChanges.set(job.id, job);
+  updateJobCount();
+  scheduleJobs(250);
+}
+
+function updateJobCount() {
+  const active = [...jobs.values()].filter(activeJob);
+  const count = $('jobCount');
+  count.hidden = !active.length;
+  count.textContent = active.length === 1 ? active[0].processed + ' / ' + active[0].total : active.length + ' 项进行中';
+}
+
+function applyJobChanges() {
+  // Leave an open dialog, an in-progress selection or an edited settings field untouched.
+  if (!data || busy || modal.open || viewer.open || drawer.open || selected.size ||
+      $('actions').contains(document.activeElement) || !jobChanges.size) return;
+  const items = new Map(data.items.map(item => [item.itemId, item]));
+  let changed = false;
+  for (const job of jobChanges.values()) {
+    for (const file of job.files) {
+      const id = file.itemId;
+      const item = items.get(id);
+      const key = job.id + '/' + id;
+      if (file.status === 'undone') {
+        const previous = originalStates.get(key);
+        if (previous) {
+          items.set(id, previous);
+          changed = true;
+        }
+        originalStates.delete(key);
+      } else if (item && ['copied','staged','expired'].includes(file.status)) {
+        if (!originalStates.has(key)) originalStates.set(key, item);
+        if (file.status === 'copied') items.set(id, {
+          ...item, archived: true, copyUnavailable:false, staleArchive: false, unarchivedWarning: false
+        });
+        else items.delete(id);
+        changed = true;
+      }
+    }
+  }
+  jobChanges.clear();
+  if (!changed) return;
+  const scroll = $('canvas').scrollTop;
+  data.items = [...items.values()];
+  indexData(data);
+  render();
+  $('canvas').scrollTop = scroll;
+}
+
+function jobCard(job) {
+  const card = el('article', 'card jobCard');
+  card.dataset.id = job.id;
+  const state = span(jobStates[job.status] || job.status, 'badge ' +
+    (job.failed ? 'red' : job.status === 'completed' ? 'green' : 'muted'));
+  const progress = el('progress');
+  progress.max = Math.max(1, job.total);
+  progress.value = job.processed;
+  progress.setAttribute('aria-label', job.projectName + ' 归档进度');
+  const controls = box('line jobTools');
+  const action = (name, label, cls = '') => {
+    const b = button(label, () => changeJob(job, name), cls, jobActions.has(job.id));
+    b.dataset.action = name;
+    controls.append(b);
+  };
+  if (['queued','running'].includes(job.status)) action('pause', '暂停');
+  if (job.status === 'paused') action('resume', '继续', 'primary');
+  if (['queued','running','paused'].includes(job.status)) action('cancel', '取消任务', 'danger');
+  if (['partial','failed'].includes(job.status) && (job.failed || job.status === 'failed')) action('retry', '重试失败项', 'primary');
+  if (job.canUndo && !activeJob(job)) action('undo', '撤销归档');
+  const details = el('details', '', el('summary', '', '文件明细 · ' + job.files.length + ' 项'));
+  details.ontoggle = () => {
+    if (!details.open || details.children.length > 1) return;
+    const files = [...job.files].sort((a, b) => Number(!!b.error) - Number(!!a.error));
+    for (const file of files) details.append(box('detail', box('line', span(file.name, 'grow'),
+      span(fileStates[file.status] || file.status, file.error ? 'red' : 'muted'),
+      job.canUndo && file.canUndo ? button('撤销此项', () => changeJob(job, 'undo', file), '', jobActions.has(job.id)) : null),
+      file.expiresAt && el('small', '', '暂存到期 ' + formatTime(file.expiresAt)),
+      file.error && el('small', 'red', file.error)));
+  };
+  card.append(box('line', el('strong', 'grow', job.projectName), state, span(job.processed + ' / ' + job.total)),
+    el('small', '', formatTime(job.createdAt)), progress,
+    el('small', '', '已复制 ' + job.copied + ' · 暂存原件 ' + job.staged + ' · 跳过 ' + job.skipped + ' · 失败 ' + job.failed),
+    box('error', job.error || ''), controls, details);
+  if (job.unconfirmed) card.append(el('small', 'red', job.unconfirmed + ' 项回收结果待核对，已停止自动重试，请查看明细。'));
+  if (job.status === 'undone') card.append(el('small', '', '若文件列表没有同步恢复，请重新扫描。'));
+  return card;
+}
+
+function renderJobs() {
+  if (!center.open) return;
+  const list = $('jobList');
+  const previous = new Map([...list.children].map(card => [card.dataset.id, card]));
+  const ordered = [...jobs.values()].sort((a, b) =>
+    Number(activeJob(b)) - Number(activeJob(a)) || Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  if (!ordered.length) { list.replaceChildren(empty('暂无归档任务')); return; }
+  for (const [index, job] of ordered.entries()) {
+    const prev = previous.get(job.id);
+    const version = [job.updatedAt, job.processed, job.status, job.canUndo, jobActions.has(job.id)].join('/');
+    let card = prev;
+    if (!prev || prev.dataset.version !== version) {
+      card = jobCard(job);
+      card.dataset.version = version;
+      const details = prev?.querySelector('details');
+      if (details?.open) {
+        const scroll = details.scrollTop;
+        const next = card.querySelector('details');
+        next.open = true;
+        next.ontoggle();
+        requestAnimationFrame(() => { next.scrollTop = scroll; });
+      }
+      prev?.replaceWith(card);
+    }
+    if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+  }
+  for (const [id, card] of previous) if (!jobs.has(id)) card.remove();
+}
+
+async function changeJob(job, action, file) {
+  if (jobActions.has(job.id)) return;
+  if (action === 'undo' && !window.confirm((file ? '撤销「' + file.name + '」？' : '撤销此批次？') + '将尝试恢复暂存原件并移除本次新增且未修改的归档副本。目录组和搬家纸条需手动处理。')) return;
+  if (action === 'cancel' && !window.confirm('停止后续处理？已完成的文件保留，需要时可另行撤销。')) return;
+  jobActions.add(job.id);
+  $('jobError').textContent = '';
+  delete $('jobError').dataset.poll;
+  renderJobs();
+  try {
+    const result = await request('archive-jobs/' + encodeURIComponent(job.id) + '/' + action, file ? { itemId: file.itemId } : {});
+    pollGeneration++;
+    acceptJob(result.job);
+    updateJobCount();
+  } catch (error) { $('jobError').textContent = error.message; }
+  finally {
+    jobActions.delete(job.id);
+    renderJobs();
+    scheduleJobs(300);
+  }
+}
+
+function acceptJob(job) {
+  const old = jobs.get(job.id);
+  jobs.set(job.id, job);
+  if (!old || activeJob(job) || (old.status === job.status && old.updatedAt === job.updatedAt)) return;
+  jobChanges.set(job.id, job);
+  if (job.status !== 'paused' && !center.open && !busy) {
+    notice(job.projectName + ' · ' + jobStates[job.status] + ' · 已复制 ' + job.copied +
+      ' · 暂存 ' + job.staged + ' · 失败 ' + job.failed, button('查看任务', openJobs));
+  }
+}
+
+async function refreshJobs() {
+  const generation = ++pollGeneration;
+  clearTimeout(pollTimer);
+  let delay = 10000;
+  try {
+    const result = await request('archive-jobs');
+    if (generation !== pollGeneration) return;
+    const current = new Set(result.jobs.map(job => job.id));
+    for (const id of jobs.keys()) if (!current.has(id)) jobs.delete(id);
+    for (const job of result.jobs) acceptJob(job);
+    updateJobCount();
+    applyJobChanges();
+    renderJobs();
+    if ($('jobError').dataset.poll) {
+      $('jobError').textContent = '';
+      delete $('jobError').dataset.poll;
+    }
+    delay = result.jobs.some(activeJob) || jobChanges.size ? 1500 : center.open ? 5000 : 30000;
+  } catch (error) {
+    if (generation !== pollGeneration) return;
+    $('jobError').dataset.poll = '1';
+    $('jobError').textContent = '读取任务失败，稍后将自动重试。' + error.message;
+  } finally {
+    if (generation === pollGeneration) scheduleJobs(delay);
+  }
+}
+
+function openJobs() {
+  $('sidebar').classList.remove('expanded');
+  if (!center.open) center.showModal();
+  renderJobs();
+  refreshJobs();
+}
+$('jobs').prepend(icon('clock'));
+$('jobs').onclick = openJobs;
+$('reloadJobs').onclick = refreshJobs;
+$('closeJobs').onclick = () => center.close();
+window.addEventListener('focus', refreshJobs);
+refreshJobs();
+run(startPrivateScan, '正在检查扫描范围…');
+window.addEventListener('beforeunload', event => {
+  if ([...jobs.values()].some(activeJob) || (busy && data && modal.open && $('progress').textContent.includes('整理'))) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});

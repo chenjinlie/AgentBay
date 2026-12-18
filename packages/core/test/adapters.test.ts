@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promis
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import test, { type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { AgentBayLedger, assertPathWithinAllowedRoots, scanAllTools } from '../dist/index.js';
@@ -31,6 +33,41 @@ async function fixture(t: TestContext) {
   const scan = () => scanAllTools({ homeDir, rootOverrides, ledger, allowedArchiveRoots: [homeDir] });
   return { homeDir, rootOverrides, ledger, add, db, scan };
 }
+
+test('a denied root and partial index leave the third tool usable',async t=>{
+  const {scan,add,rootOverrides}=await fixture(t);
+  await add('cx/session_index.jsonl','bad row');
+  await add('ag/brain/id/subject.md','readable');
+  const original=fsPromises.readdir;
+  const mocked=t.mock.method(fsPromises,'readdir',async (dir:string,opts:object)=>{
+    if (dir===rootOverrides.workbuddy) throw Object.assign(Error('denied'),{code:'EACCES'});
+    return original(dir,opts);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result=await scan();
+    assert.deepEqual(result.toolStatus,{workbuddy:'denied',codex:'partial',antigravity:'available'});
+    assert.ok(result.items.some(item=>item.displayPath?.endsWith('subject.md')));
+  } finally { mocked.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('same directories merge, equal basenames stay separate and one malformed index leaves other tools usable',async t=>{
+  const {scan,add,db,rootOverrides}=await fixture(t);
+  db('wb/workbuddy.db', "CREATE TABLE sessions(id,title,custom_title,cwd); INSERT INTO sessions VALUES('w','wb',null,'D:/north/Area/../Demo/')");
+  await add('cx/sessions/one.jsonl',JSON.stringify({type:'session_meta',payload:{cwd:'D:/north/Demo',timestamp:'2025-04-05T06:00:00Z'}}));
+  await add('cx/session_index.jsonl','bad');
+  await add('ag/brain/other/meta.json',JSON.stringify({cwd:'D:/south/Demo'}));
+  const first=await scan();
+  assert.deepEqual(first.projects.map(p=>p.sessionCount).sort(),[1,2]);
+  assert.equal(first.sessions.find(s=>s.sessionId==='one')?.createdAt,'2025-04-05T06:00:00.000Z');
+  assert.deepEqual(first.toolStatus,{codex:'partial',workbuddy:'available',antigravity:'available'});
+  await rm(rootOverrides.workbuddy,{recursive:true});
+  await add('wb','wrong type');
+  await rm(rootOverrides.antigravity,{recursive:true});
+  const next=await scan();
+  assert.deepEqual(next.toolStatus,{codex:'partial',workbuddy:'unsupported',antigravity:'missing'});
+  assert.equal(next.sessions.length,1);
+});
 
 test('native indexes, annotations and workspace URIs resolve even without visible transcripts', async t => {
   const { scan, db, add, rootOverrides, ledger } = await fixture(t);

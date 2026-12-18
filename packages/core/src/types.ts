@@ -26,9 +26,11 @@ export interface ScanItem {
   modifiedAt?: string;
   unarchivedWarning?: boolean;
   staleArchive?: boolean;
+  copyUnavailable?: boolean;
 }
 
 export interface SessionRecord {
+  createdAt?: string;
   sessionId: string;
   toolId: ToolId;
   canonicalTitle: string;
@@ -97,6 +99,8 @@ export type SessionAliasRecord = Pick<SessionRecord,
   'toolId' | 'sessionId' | 'canonicalTitle' | 'nativeTitle' | 'isLocalAlias' | 'updatedAt'>;
 
 export interface HandoffCard {
+  originals?: Array<{ location: string; state: 'available' | 'missing' | 'unavailable' }>;
+  unavailableArchives?: string[];
   project?: ProjectMapping;
   projectIds: string[];
   sessionId: string;

@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>AgentBay · AI 文档与空间整理台</title>
   <link rel="stylesheet" href="/assets/styles.css">
+  <script defer src="/assets/clientLogic.js"></script>
+<script defer src="/assets/sessionCleanup.js"></script>
+  <script defer src="/assets/organize.js"></script>
+  <script defer src="/assets/privacy.js"></script>
   <script defer src="/assets/app.js"></script>
 </head>
 <body>
@@ -22,6 +26,7 @@
     <nav id="modes" aria-label="工作区"></nav>
     <div id="filters"></div>
     <div id="scopes"></div>
+    <button id="jobs"><span class="grow">归档任务中心</span><span class="count" id="jobCount" hidden></span></button>
     <button id="history">对话改名 · 续聊与历史</button>
     <button id="systemSettings">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
@@ -46,6 +51,12 @@
     </div>
     <div id="batch" hidden></div>
   </main>
+  <dialog id="jobCenter" aria-labelledby="jobHeading">
+    <div class="line"><h2 id="jobHeading" class="grow">归档任务中心</h2><button id="reloadJobs">刷新</button><button class="close" id="closeJobs" aria-label="关闭">×</button></div>
+    <small>关闭页面后服务会继续处理。取消只停止后续文件，已完成的文件可按批次撤销。目录组仅复制，不支持自动撤销。搬家纸条需手动清理。</small>
+    <div class="error" role="alert" id="jobError"></div>
+    <div class="details" id="jobList"></div>
+  </dialog>
   <dialog id="drawer" aria-labelledby="filename"></dialog>
   <dialog id="modal" aria-labelledby="caption"></dialog>
   <dialog id="viewer" class="viewer" aria-labelledby="viewerTitle"></dialog>

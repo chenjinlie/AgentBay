@@ -47,7 +47,7 @@ interface CleanOptions extends Consent {
   verifyBeforeTrash?: (item: ScanItem) => Promise<boolean>;
 }
 
-async function systemTrash(paths: string[]): Promise<void> {
+export async function systemTrash(paths: string[]): Promise<void> {
   const { default: trash } = await import('trash');
   await trash(paths, { glob: false });
 }
@@ -104,6 +104,7 @@ async function sequentialTrashClean(
       id: randomUUID(), opType: 'trash_clean', itemId: item.itemId, sourcePath: item.path,
       status: 'pending', createdAt: new Date().toISOString(),
     };
+    ledger.recordLedger(operation);
     try {
       await (options.trashFn ?? systemTrash)([item.path]);
     } catch {
@@ -114,7 +115,7 @@ async function sequentialTrashClean(
       result.skippedCount = plan.items.length - result.trashedCount - result.failedCount;
       break;
     }
-    entries.push({ ...operation, status: 'completed' });
+    ledger.recordLedger({ ...operation, status: 'completed' });
     result.trashedItemIds.push(item.itemId);
     result.trashedCount++;
     result.trashedBytes += size;

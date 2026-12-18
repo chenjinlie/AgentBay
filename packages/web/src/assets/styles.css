@@ -79,7 +79,7 @@ nav button {padding:12px 14px;font-size:15px;color:var(--ink);margin-bottom:5px;
 #scopes button {gap:7px;padding:10px;font-weight:500;margin-bottom:3px}
 #scopes small {font-size:11px;min-width:45px;text-align:right}
 #scopes .icon {width:16px}
-#history {border-top:1px solid var(--line);border-radius:0;margin-top:12px;padding:16px 10px 6px}
+#jobs {border-top:1px solid var(--line);border-radius:0;margin-top:12px;padding:16px 10px 6px}
 main {min-width:0;min-height:0;display:flex;flex-direction:column;position:relative}
 header {height:56px;flex:none;background:var(--paper);border-bottom:1px solid var(--line);padding:0 28px}
 header small {margin-top:1px}
@@ -281,3 +281,21 @@ textarea {resize:vertical;min-height:76px}
 @media (max-width:480px) {
   .model-form .model-field {grid-template-columns:minmax(0,1fr);gap:4px}
 }
+
+#jobs {padding-bottom:10px;color:var(--ink)}
+#jobs .count {color:var(--accent);background:var(--tint)}
+#jobCenter {width:min(700px,95vw)}
+#jobList {display:grid;gap:12px;scrollbar-width:thin}
+.jobCard {padding:16px;min-width:0}
+.jobCard progress {display:block;width:100%;height:9px;accent-color:var(--accent);margin:12px 0 8px}
+.jobCard details {max-height:240px;overflow:auto;scrollbar-width:thin}
+.jobCard summary {position:sticky;top:0;background:var(--paper);padding-block:6px}
+.jobCard .line {flex-wrap:wrap;gap:8px}
+.jobCard .jobTools:not(:empty) {margin:10px 0}
+.jobCard .error {margin-block:6px}
+.jobCard .detail {overflow-wrap:anywhere}
+
+#modal:has([aria-label="文件分类"]), #modal:has([aria-label="对话筛选"]) {width:min(820px,95vw);gap:10px}
+#modal .settings {padding:0;gap:8px}
+#modal .details {min-height:120px}
+#modal .settings select {max-width:100%}

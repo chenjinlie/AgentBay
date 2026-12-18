@@ -1,18 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { lstat, mkdir, open, readdir, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { contains, type ScanRegistry } from './adapters.js';
 import { createDryRunPlan, executeTrashClean } from './cleaner.js';
 import type { AgentBayLedger } from './ledger.js';
-import { assertSafeArchiveTargetDir, manifestPathFor, portablePath, readArchiveManifest } from './manifest.js';
+import { assertSafeArchiveTargetDir, manifestPathFor, portablePath, readArchiveManifest, type ArchiveManifest } from './manifest.js';
 import { assertPathWithinAllowedRoots, rejectSymlinkOrJunction, isRedirectStub } from './security.js';
 import type { ArchiveManifestEntry, ArchiveRequest, LedgerEntry, ScanItem } from './types.js';
 
-export { assertSafeArchiveTargetDir, portablePath };
+export { assertSafeArchiveTargetDir, portablePath, readArchiveManifest };
 
-interface ArchiveOptions {
+export interface ArchiveOptions {
+  onPrepared?: (item: ScanItem, entry: ArchiveManifestEntry) => void;
+  onCopied?: (item: ScanItem, entry: ArchiveManifestEntry) => void;
+  onSkipped?: (item: ScanItem, reason: 'duplicate' | 'conflict') => void;
+  onFailed?: (item: ScanItem, error: unknown) => void;
   allowedRoots: string[];
   projectRoot?: string;
   allowedArchiveRoots?: string[];
@@ -35,6 +39,7 @@ async function* filesUnder(file: string, roots: string[], directory: boolean): A
   }
   if (!directory || !stat.isDirectory()) throw new Error('Source type changed');
   for (const child of await readdir(file, { withFileTypes: true })) {
+    if (/^\.agentbay(?:-stage)?$/i.test(child.name)) continue;
     if (child.isDirectory() || child.isFile()) {
       yield* filesUnder(path.join(file, child.name), roots, child.isDirectory());
     }
@@ -65,31 +70,38 @@ async function destination(dir: string, source: string, sha: string, prior: stri
   }
 }
 
-async function verifiedCopy(source: string, target: string, sha: string) {
+async function verifiedCopy(source: string, target: string, sha: string, prepared: () => void) {
   await rejectSymlinkOrJunction(source);
   await rejectSymlinkOrJunction(path.dirname(target));
   // Only a file successfully created by this operation can be removed on failure.
-  const handle = await open(target, 'wx', 0o600);
+  const tmp = path.join(path.dirname(target),'.agentbay-'+randomUUID()+'.part');
+  const handle = await open(tmp, 'wx', 0o600);
+  const created = await handle.stat({ bigint: true }).catch(async error => {
+    await handle.close();
+    throw error;
+  });
+  const ownsTarget = async (file: string) => {
+    await rejectSymlinkOrJunction(file);
+    const current = await lstat(file, { bigint: true });
+    return current.isFile() && current.nlink === 1n && current.dev === created.dev && current.ino === created.ino;
+  };
   try {
     await pipeline(createReadStream(source), handle.createWriteStream());
-    if (await existingDigest(target) !== sha) throw new Error('SHA256 mismatch');
+    if (await existingDigest(tmp) !== sha || await existingDigest(source) !== sha || !await ownsTarget(tmp))
+      throw new Error('SHA256 mismatch or replaced target');
+    // Publish without overwriting any file created while this copy was streaming.
+    await link(tmp,target);
+    await unlink(tmp);
+    if (!await ownsTarget(target)) throw new Error('Replaced target');
+    prepared();
   } catch (error) {
     await handle.close();
-    await unlink(target);
+    if (await ownsTarget(tmp).catch(() => false)) await unlink(tmp);
     throw error;
   }
 }
 
-function appendManifest(dir: string, entry: ArchiveManifestEntry) {
-  const manifest = readArchiveManifest(dir) ?? {
-    version: 1, projectId: entry.projectId, updatedAt: entry.archivedAt, entries: [],
-  };
-  if (manifest.projectId !== entry.projectId) throw new Error('Different archive project');
-  const existing = manifest.entries.find(e => e.originalPath === entry.originalPath &&
-    e.archivedPath === entry.archivedPath && e.sha256 === entry.sha256);
-  if (existing) return existing;
-  manifest.entries.push(entry);
-  manifest.updatedAt = entry.archivedAt;
+function writeManifest(dir: string, manifest: ArchiveManifest) {
   const file = manifestPathFor(dir);
   const tmp = file + '.' + randomUUID() + '.tmp';
   const json = JSON.stringify(manifest, (key, value) =>
@@ -97,10 +109,57 @@ function appendManifest(dir: string, entry: ArchiveManifestEntry) {
   writeFileSync(tmp, json + '\n', { flag: 'wx', mode: 0o600 });
   try { renameSync(tmp, file); }
   catch (error) { unlinkSync(tmp); throw error; }
-  return entry;
 }
 
-async function writeStub(entry: ArchiveManifestEntry) {
+export function removeManifestEntry(dir: string, entry: ArchiveManifestEntry) {
+  const manifest = readArchiveManifest(dir);
+  if (!manifest || manifest.projectId !== entry.projectId) return false;
+  const index = manifest.entries.findIndex(e => e.originalPath === entry.originalPath &&
+    e.archivedPath === entry.archivedPath && e.sha256 === entry.sha256 &&
+    e.archivedAt === entry.archivedAt && e.toolId === entry.toolId && e.sessionId === entry.sessionId);
+  if (index < 0) return false;
+  manifest.entries.splice(index, 1);
+  manifest.updatedAt = new Date().toISOString();
+  writeManifest(dir, manifest);
+  return true;
+}
+
+type Prepared = {
+  item: ScanItem;
+  op: LedgerEntry;
+  entry: ArchiveManifestEntry;
+  duplicate: boolean;
+  versioned: boolean;
+};
+
+// Read, merge and replace without yielding, so another in-process batch cannot lose entries.
+function appendBatch(dir: string, projectId: string, batch: Prepared[]) {
+  const manifest: ArchiveManifest = readArchiveManifest(dir) ?? {
+    version: 1, projectId, updatedAt: new Date().toISOString(), entries: [],
+  };
+  if (manifest.projectId !== projectId) throw new Error('Different archive project');
+  const key = (e: ArchiveManifestEntry) => JSON.stringify([e.originalPath, e.archivedPath, e.sha256]);
+  const byKey = new Map(manifest.entries.map(e => [key(e), e]));
+  let changed = false;
+  for (const record of batch) {
+    const id = key(record.entry);
+    const prior = byKey.get(id);
+    if (prior) {
+      if (record.duplicate) record.entry = prior;
+      else { Object.assign(prior, record.entry); changed = true; }
+    } else {
+      manifest.entries.push(record.entry);
+      byKey.set(id, record.entry);
+      changed = true;
+    }
+  }
+  if (changed) {
+    manifest.updatedAt = new Date().toISOString();
+    writeManifest(dir, manifest);
+  }
+}
+
+export async function writeStub(entry: ArchiveManifestEntry) {
   await rejectSymlinkOrJunction(entry.originalPath);
   const text = [
     '<!-- AgentBay archive -->', '# 归档副本', '项目 ID：' + entry.projectId,
@@ -155,51 +214,88 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
     return item;
   });
   const verified = new Map<string, ArchiveManifestEntry>();
-  async function archiveFile(item: ScanItem, op: LedgerEntry) {
+  function fail(item: ScanItem, op: LedgerEntry, error: unknown) {
+    ledger.recordLedger({ ...op, status: 'failed', error: error instanceof Error ? error.message : 'Archive failed' });
+    result.failedCount++;
+    options.onFailed?.(item, error);
+  }
+
+  let previous: ArchiveManifest | undefined;
+  let initialized = false;
+  async function prepare(item: ScanItem, op: LedgerEntry): Promise<Prepared | undefined> {
     const source = op.sourcePath;
     assertSafeArchiveTargetDir(dir, options.allowedArchiveRoots);
-    const manifest = readArchiveManifest(dir);
-    if (manifest && manifest.projectId !== projectId) throw new Error('Different archive project');
-    await mkdir(path.dirname(manifestPathFor(dir)), { recursive: true });
+    if (!initialized) {
+      previous = readArchiveManifest(dir);
+      if (previous && previous.projectId !== projectId) throw new Error('Different archive project');
+      initialized = true;
+    }
+    await mkdir(path.dirname(result.manifestPath), { recursive: true });
     await rejectSymlinkOrJunction(path.dirname(result.manifestPath));
     await rejectSymlinkOrJunction(source);
+    const before = await lstat(source,{bigint:true});
     const sha256 = await digest(source);
     op.sha256 = sha256;
     const prior = ledger.hasArchiveWithSha(projectId, source);
     const saved = prior?.sha256 === sha256 ? prior.archivedPath :
-      manifest?.entries.find(e => e.originalPath === source && e.sha256 === sha256)?.archivedPath;
+      previous?.entries.find(e => e.originalPath === source && e.sha256 === sha256)?.archivedPath;
     const dest = await destination(dir, source, sha256, saved, onConflict);
     if (!dest) {
       ledger.recordLedger({ ...op, status: 'skipped', error: 'Name conflict' });
       result.skippedConflictCount++;
+      options.onSkipped?.(item, 'conflict');
       return;
     }
     op.targetPath = dest.file;
     ledger.recordLedger(op);
-    if (!dest.duplicate) await verifiedCopy(source, dest.file, sha256);
-    const entry = appendManifest(dir, {
+    const entry = {
       originalPath: source, archivedPath: dest.file, projectId, sha256, toolId: item.toolId,
       sessionId: item.sessionId, archivedAt: new Date().toISOString(),
-    });
-    if (request.writeRedirectStub !== false) result.stubPaths.push(await writeStub(entry));
-    ledger.recordArchiveManifest(entry);
-    ledger.recordLedger({ ...op, status: dest.duplicate ? 'skipped' : 'completed' });
-    result.entries.push(entry);
-    if (dest.duplicate) result.skippedDedupeCount++;
-    else {
-      result.archivedCount++;
-      if (dest.versioned) result.versionedCount++;
-      if (request.trashSourceAfterVerify === true && !item.isDirectoryGroup && !item.locked) {
-        verified.set(item.itemId, entry);
-      }
+    };
+    if (!dest.duplicate) await verifiedCopy(source, dest.file, sha256, () => options.onPrepared?.(item, entry));
+    const after = await lstat(source,{bigint:true});
+    if (before.ino!==after.ino || before.dev!==after.dev || before.ctimeNs!==after.ctimeNs ||
+        before.size!==after.size || after.isSymbolicLink()) throw new Error('Source changed');
+    return { item, op, entry, duplicate: dest.duplicate, versioned: dest.versioned };
+  }
+
+  async function commit(batch: Prepared[]) {
+    if (!batch.length) return;
+    try { appendBatch(dir, projectId, batch); }
+    catch (error) {
+      for (const { item, op } of batch) fail(item, op, error);
+      return;
+    }
+    for (const { item, op, entry, duplicate, versioned } of batch) {
+      try {
+        ledger.recordArchiveManifest(entry);
+        ledger.recordLedger({ ...op, status: duplicate ? 'skipped' : 'completed' });
+        if (duplicate) options.onSkipped?.(item, 'duplicate');
+        else options.onCopied?.(item, entry);
+        if (request.writeRedirectStub !== false) result.stubPaths.push(await writeStub(entry));
+        result.entries.push(entry);
+        if (duplicate) result.skippedDedupeCount++;
+        else {
+          result.archivedCount++;
+          if (versioned) result.versionedCount++;
+          if (request.trashSourceAfterVerify === true && !item.isDirectoryGroup && !item.locked) {
+            verified.set(item.itemId, entry);
+          }
+        }
+      } catch (error) { fail(item, op, error); }
     }
   }
 
-  function fail(op: LedgerEntry, error: unknown) {
-    ledger.recordLedger({ ...op, status: 'failed', error: error instanceof Error ? error.message : 'Archive failed' });
-    result.failedCount++;
+  // Four streaming copies at most. Serialize equal basenames in input order to preserve
+  // version/skip semantics, and persist up to 32 entries in one manifest replacement.
+  const lanes = new Map<string, Promise<Prepared | undefined>>();
+  const pendingCopies = new Set<Promise<Prepared | undefined>>();
+  const batch: Promise<Prepared | undefined>[] = [];
+  async function flush() {
+    const entries = await Promise.all(batch.splice(0));
+    await commit(entries.filter((e): e is Prepared => !!e));
+    lanes.clear();
   }
-
   for (const item of items) {
     const initial = pending(item, item.path, dir);
     ledger.recordLedger(initial);
@@ -207,20 +303,28 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
     try {
       if (item.riskTier === 'protected') throw new Error('Protected item');
       for await (const source of filesUnder(item.path, options.allowedRoots, !!item.isDirectoryGroup)) {
+        if (pendingCopies.size >= 4) await Promise.race(pendingCopies);
         const op = processed ? pending(item, source, dir) : { ...initial, sourcePath: source };
         if (processed || source !== item.path) ledger.recordLedger(op);
         processed = true;
-        try {
-          await archiveFile(item, op);
-        } catch (error) {
-          fail(op, error);
-        }
+        const key = path.basename(source).toLowerCase();
+        const earlier = lanes.get(key);
+        const work = Promise.resolve(earlier).then(() => prepare(item, op)).catch(error => {
+          fail(item, op, error);
+          return undefined;
+        });
+        lanes.set(key, work);
+        pendingCopies.add(work);
+        work.then(() => pendingCopies.delete(work), () => pendingCopies.delete(work));
+        batch.push(work);
+        if (batch.length >= 32) await flush();
       }
       if (!processed) ledger.recordLedger({ ...initial, status: 'skipped' });
     } catch (error) {
-      fail(processed ? pending(item, item.path, dir) : initial, error);
+      fail(item, processed ? pending(item, item.path, dir) : initial, error);
     }
   }
+  await flush();
   // Only new, completed copies from this invocation can authorize cleanup.
   if (verified.size) {
     const consent = { allowConfirmItems: true };
