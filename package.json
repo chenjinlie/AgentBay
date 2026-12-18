@@ -1,7 +1,7 @@
 {
   "name": "agentbay",
   "version": "0.1.0",
-  "description": "按项目找回 Antigravity、Codex 和 WorkBuddy 的对话与文件，在本机归档成果、清理空间，换个助手接着做。 | Find chats and files by project, archive your work locally, review disk usage and continue with another AI assistant.",
+  "description": "AgentBay 是一款本地项目整理工具。按项目查找 Codex、WorkBuddy 和 Antigravity 的对话与文件，对比版本、归档成果，换个助手也能接着做。 | Find chats and files across AI assistants by project, compare versions, archive your work locally and pick up where you left off with another assistant.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/chenjinlie/AgentBay#readme",
   "repository": {
