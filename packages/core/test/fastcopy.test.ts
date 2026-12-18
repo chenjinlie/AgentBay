@@ -51,3 +51,38 @@ test('batched archive tracks only new files, serializes collisions, and removes 
   assert.equal(removeManifestEntry(targetDir, first), false);
   assert.equal(rows().length, 35);
 });
+
+test('AC09: ENOSPC before publication preserves the previous copy and never recycles the source', async t => {
+  const {default:fs} = await import('node:fs/promises');
+  const {syncBuiltinESMExports} = await import('node:module');
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-full-'));
+  const folder = path.join(root,'work');
+  await mkdir(folder);
+  const source = path.join(folder, 'draft.md'), targetDir = path.join(root, 'archive');
+  const registry = new ScanRegistry(), ledger = new AgentBayLedger(':memory:');
+  t.after(async () => { ledger.close(); await rm(root, {recursive:true,force:true}); });
+  await writeFile(source,'old');
+  const item = registry.register({toolId:'workspace',path:source,category:'project_docs',riskTier:'history',locked:false,sizeBytes:3});
+  const recycled: string[] = [];
+  const run = (move:boolean) => archiveItems({projectId:'p',itemIds:[item.itemId],targetDir,
+    writeRedirectStub:false,trashSourceAfterVerify:move},registry,ledger,{
+    allowedRoots:[folder],allowedArchiveRoots:[root],trashFn:async paths=>{recycled.push(...paths);}
+  });
+  const initial = await run(false);
+  assert.equal(initial.archivedCount,1);
+  await writeFile(source,'new');
+  const original=fs.link;
+  let injected=false;
+  try {
+    fs.link=async () => { injected=true; throw Object.assign(Error('full'),{code:'ENOSPC'}); };
+    syncBuiltinESMExports();
+    const failed=await run(true);
+    assert.equal(injected,true);
+    assert.equal(failed.failedCount,1);
+    assert.equal(failed.archivedCount,0);
+  } finally { fs.link=original; syncBuiltinESMExports(); }
+  assert.equal(ledger.countArchives(),1);
+  assert.equal(readFileSync(initial.entries[0].archivedPath,'utf8'),'old');
+  assert.equal(readFileSync(source,'utf8'),'new');
+  assert.deepEqual(recycled,[]);
+});

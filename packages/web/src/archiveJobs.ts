@@ -14,6 +14,7 @@ type FileState = {
   stage?: string;
   stagedAt?: number;
   origin?: string;
+  confirmed?: Array<{path:string; duplicate:boolean}>;
   error?: string;
 };
 // Scans store new Date(mtimeMs).toISOString(), i.e. the mtime truncated to whole
@@ -171,13 +172,13 @@ export class ArchiveQueue {
     return this.reconcileVersion(job,f);
   }
 
-  submit(spec: Spec, items: ScanItem[], registry: ScanRegistry) {
+  submit(spec: Spec, items: ScanItem[], registry: ScanRegistry, confirmed?: Map<string, FileState['confirmed']>) {
     if (this.stopping) return;
     const paths = new Set(items.map(i => i.path));
     if (this.jobs.some(j => (this.inBatch === j || active(j) || j.status === 'paused') && j.files.some(f => paths.has(f.item.path)))) return;
     const now = new Date().toISOString();
     const job: Job = { ...spec, status: 'queued', id: randomUUID(), createdAt: now, updatedAt: now,
-      files: items.map(item => ({ item: { ...item }, status: 'pending' })) };
+      files: items.map(item => ({ item: { ...item }, confirmed:confirmed?.get(item.itemId), status: 'pending' })) };
     this.save(job, job.files);
     this.jobs.push(job);
     this.registries.set(job.id, registry);
@@ -273,7 +274,7 @@ export class ArchiveQueue {
       const item = byPath.get(f.item.path);
       if (f.entry && f.stage) continue;
       if (!item || !registry.getById(item.itemId) || item.toolId !== f.item.toolId || item.riskTier === 'protected' ||
-          item.sizeBytes !== f.item.sizeBytes || item.modifiedAt !== f.item.modifiedAt ||
+          item.sizeBytes !== f.item.sizeBytes || item.modifiedAt !== f.item.modifiedAt || item.scanIdentity !== f.item.scanIdentity ||
           !!item.isDirectoryGroup !== !!f.item.isDirectoryGroup) {
         fail(f, '原件已变化或不可用，请重新扫描'); continue;
       }
@@ -304,7 +305,11 @@ export class ArchiveQueue {
         itemIds: [...byId.keys()], projectId: job.projectId, targetDir: dest,
         onConflict: job.onConflict, writeRedirectStub: job.writeRedirectStub, trashSourceAfterVerify: false,
       }, registry, this.ledger, {
-        allowedRoots: job.allowedRoots, projectRoot: job.projectRoot, allowedArchiveRoots: [job.targetDir],
+        requireScannedVersion: true, allowedRoots: job.allowedRoots, projectRoot: job.projectRoot, allowedArchiveRoots: [job.targetDir],
+        acceptsDestination: (item, target, duplicate) => {
+          const paths = byId.get(item.itemId)?.confirmed;
+          return !paths || paths.some(p => p.path === target && p.duplicate === duplicate);
+        },
         onCopied: (item, entry) => {
           if (item.isDirectoryGroup) return;
           const f = byId.get(item.itemId)!;
@@ -316,8 +321,10 @@ export class ArchiveQueue {
           f.status = 'skipped';
           f.error = reason === 'duplicate' ? '已有相同副本' : '同名冲突';
         },
-        onFailed: item => {
+        onFailed: (item,error) => {
           const f = byId.get(item.itemId)!;
+          if (error instanceof Error && error.message === 'Archive destination changed')
+            return fail(f,'目标路径或副本状态已变化，请重新预览');
           fail(f, f.entry ? '已复制，搬家纸条写入失败，原件保留' : '复制或校验失败，原件保留');
         },
       });

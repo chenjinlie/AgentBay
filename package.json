@@ -1,7 +1,7 @@
 {
   "name": "agentbay",
   "version": "0.1.0",
-  "description": "Local-first Node 24 Web + MCP workspace organizer for Antigravity, Codex, and WorkBuddy — safe cleanup, SHA-256 artifact archiving, native title sync, and handoff cards.",
+  "description": "按项目找回 Antigravity、Codex 和 WorkBuddy 的对话与文件，在本机归档成果、清理空间，换个助手接着做。 | Find chats and files by project, archive your work locally, review disk usage and continue with another AI assistant.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/chenjinlie/AgentBay#readme",
   "repository": {

@@ -258,6 +258,40 @@ test('rescans retain both titles and compare source against the newest copy', as
   assert.ok(!await stale());
 });
 
+test('native renames keep the original title searchable and yield to later external renames', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-m3-native-'));
+  const ledger = new AgentBayLedger(path.join(homeDir, 'ledger.sqlite'));
+  t.after(async () => {
+    ledger.close();
+    await rm(homeDir, { recursive: true, force: true });
+  });
+  const folder = path.join(homeDir, '.codex', 'sessions', 'demo');
+  const source = path.join(folder, 'meta.json');
+  await mkdir(folder, { recursive: true });
+  await writeFile(source, JSON.stringify({ title: session.nativeTitle }));
+  await applyRenames([{ ...session, newTitle: '人工自定义名称' }], ledger, {
+    codexRenameFn: async (_id, title) => { await writeFile(source, JSON.stringify({ title })); },
+  });
+  const snapshot = await scanAllTools({ homeDir, ledger });
+  const scanned = snapshot.sessions.find(s => s.sessionId === 'demo')!;
+  assert.equal(scanned.canonicalTitle, '人工自定义名称');
+  assert.equal(scanned.nativeTitle, session.nativeTitle);
+  assert.equal(scanned.titleConfirmed, true);
+  assert.equal(scanned.isLocalAlias, false);
+  assert.equal(searchWorkspace(snapshot, session.nativeTitle).sessions[0].sessionId, 'demo');
+  const [preview] = previewTemplateRenames([{...scanned, createdAt:session.updatedAt}]);
+  assert.equal(preview.titleConfirmed, true);
+  assert.equal(preview.alreadyFormatted, true);
+  assert.equal(preview.proposedTitle, '0307|功能|人工自定义名称');
+
+  await writeFile(source, JSON.stringify({ title: session.nativeTitle }));
+  const external = await scanAllTools({ homeDir, ledger });
+  const renamed = external.sessions.find(s => s.sessionId === 'demo')!;
+  assert.equal(renamed.canonicalTitle, session.nativeTitle);
+  assert.equal(renamed.nativeTitle, session.nativeTitle);
+  assert.ok(!renamed.titleConfirmed);
+});
+
 test('Antigravity environment bridge acknowledgement without readback is unverified', async t => {
   const ledger = new AgentBayLedger(':memory:');
   const env = { ...process.env };

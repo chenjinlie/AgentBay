@@ -24,6 +24,7 @@ export interface ScanItem {
   sessionId?: string;
   locked: boolean;
   modifiedAt?: string;
+  scanIdentity?: string; // Private file identity at selection time, never a client input.
   unarchivedWarning?: boolean;
   staleArchive?: boolean;
   copyUnavailable?: boolean;
@@ -35,6 +36,8 @@ export interface SessionRecord {
   toolId: ToolId;
   canonicalTitle: string;
   nativeTitle: string;
+  /** True when the displayed title was explicitly confirmed by a rename. */
+  titleConfirmed?: boolean;
   suggestedTopic?: string;
   isLocalAlias: boolean;
   projectIds: string[];

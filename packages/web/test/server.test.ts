@@ -625,7 +625,10 @@ test('AI suggestions use scanned answers and documents only and never apply chan
     }
   });
   const sent: string[] = [];
+  let fault = '';
   t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    if (fault === 'offline') throw Error('offline');
+    if (fault) return Response.json({choices:[{message:{content:fault}}]});
     const text = JSON.parse(String(init.body)).messages[1].content;
     sent.push(text);
     const result = text.includes('answer example') ? { type: '修复', topic: '连续改名' } : { decision: 'keep', reason: '完整报告' };
@@ -650,6 +653,15 @@ test('AI suggestions use scanned answers and documents only and never apply chan
   assert.equal(suggestions.filter((r: {decision:string}) => r.decision === 'keep').length, 1);
   assert.equal(sent.length, 2);
   assert.doesNotMatch(sent.join(''), /private question|private code/);
+  // AC20: unexpected model output and transport failures never mutate the local plan.
+  const local = () => post('/api/rename/preview',{sessionIds:['codex:demo']});
+  const baseline = await local();
+  assert.equal(baseline.length,1);
+  for (fault of ['{"decision":"remove"}','{"type":"","topic":false}','offline']) {
+    const [failed] = await post('/api/ai/suggest',{task:'title',ids:['codex:demo']});
+    assert.equal(failed.failed,true);
+    assert.deepEqual(await local(),baseline);
+  }
   assert.deepEqual((await app.inject({ url: '/api/ledger', headers })).json().entries, []);
 });
 

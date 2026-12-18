@@ -5,6 +5,7 @@ import { guardPreview, duplicateGroups, fingerprint } from './cleanupGuard.js';
 import { redact } from './conversationAI.js';
 import { compressConversation, deleteNative, readCopy, readQuestions } from './conversations.js';
 import { ArchiveQueue } from './archiveJobs.js';
+import { previewArchive } from './archivePreview.js';
 import { analyzeMaterials } from './materialAI.js';
 import os from 'node:os';
 import { answerExcerpt, documentExcerpt } from './excerpts.js';
@@ -739,11 +740,12 @@ export function createServer(options: ServerOptions = {}) {
     return { job };
   });
 
-  for (const route of ['/api/archive', '/api/archive-jobs']) app.post(route, async (req, reply) => {
+  const jobRoutes = ['/api/archive-jobs', '/api/archive-preview'];
+  for (const route of ['/api/archive', ...jobRoutes]) app.post(route, async (req, reply) => {
     if (!snapshot || !ledger || busy) return reply.code(409).send({ error: '请先完成扫描' });
     const body = req.body;
-    if (!validBody(body, ['itemIds', 'projectId', 'targetDir', 'onConflict', 'writeRedirectStub', 'trashSourceAfterVerify', 'projectMaterials', 'classify', 'expectedTarget']) ||
-        (body.classify !== undefined && (typeof body.classify !== 'boolean' || route!=='/api/archive-jobs')) ||
+    if (!validBody(body, ['itemIds', 'projectId', 'targetDir', 'onConflict', 'writeRedirectStub', 'trashSourceAfterVerify', 'projectMaterials', 'classify', 'expectedTarget', 'confirmedFiles']) ||
+        (body.classify !== undefined && (typeof body.classify !== 'boolean' || !jobRoutes.includes(route))) ||
         (body.projectMaterials !== undefined && typeof body.projectMaterials !== 'boolean') ||
         (body.projectMaterials && (body.trashSourceAfterVerify || body.writeRedirectStub)) ||
         (body.trashSourceAfterVerify !== undefined && typeof body.trashSourceAfterVerify !== 'boolean') ||
@@ -768,6 +770,43 @@ export function createServer(options: ServerOptions = {}) {
       const item = snapshot!.registry.getById(String(id))!;
       return contains(targetDir, item.path) || (item.isDirectoryGroup && contains(item.path, targetDir));
     })) return reply.code(400).send({ error: '归档目录与所选文件重叠，请重新扫描或选择空的子目录' });
+    let confirmed: Map<string, Array<{path:string; duplicate:boolean}>> | undefined;
+    if (body.confirmedFiles !== undefined) {
+      if (route !== '/api/archive-jobs' || !Array.isArray(body.confirmedFiles))
+        return reply.code(400).send({error:'确认清单无效'});
+      const selected = new Set(body.itemIds);
+      confirmed = new Map();
+      for (const row of body.confirmedFiles) {
+        if (!validBody(row,['itemId','path','status']) || typeof row.itemId !== 'string' ||
+            !selected.has(row.itemId) || typeof row.path !== 'string' || !row.path ||
+            typeof row.status !== 'string' || !['new','update','conflict','duplicate','skip'].includes(row.status))
+          return reply.code(400).send({error:'确认范围已变化，请重新预览'});
+        const paths = confirmed.get(row.itemId) ?? [];
+        if (row.status !== 'skip') paths.push({path:row.path, duplicate:row.status==='duplicate'});
+        confirmed.set(row.itemId,paths);
+      }
+      if (confirmed.size !== selected.size) return reply.code(400).send({error:'确认清单不完整'});
+    }
+    if (route === '/api/archive-preview') {
+      const items = [...new Set(body.itemIds as string[])].map(id => snapshot!.registry.getById(id)!);
+      if (items.some(item => item.riskTier === 'protected' || /(?:^|[\\/])\.agentbay-stage(?:[\\/]|$)/i.test(item.path)))
+        return reply.code(400).send({ error: '所选文件包含受保护的内容' });
+      const view = snapshot;
+      try {
+        const free = await freeSpace(targetDir);
+        if (free < items.reduce((sum, item) => sum + item.sizeBytes, 0))
+          return reply.code(409).send({ error: '磁盘可用空间不足，请释放空间或改选位置' });
+      } catch { return reply.code(409).send({ error: '目标盘离线或目录不可写，请重新选择归档位置' }); }
+      if(view!==snapshot || busy || !currentScope()) return reply.code(409).send({error:'扫描已变化，请重新核对'});
+      const result = await previewArchive({
+        projectId: project.projectId, targetDir, items, registry: view.registry, ledger,
+        allowedRoots: view.allowedRoots, classify: body.classify === true,
+        onConflict: body.onConflict === 'skip' ? 'skip' : 'version',
+        denied: file => getScope().denies(file),
+      });
+      if (view !== snapshot || busy || !currentScope()) return reply.code(409).send({ error: '扫描或操作已变化，请重新预览' });
+      return result;
+    }
     if (route === '/api/archive-jobs') {
       const items = [...new Set(body.itemIds as string[])].map(id => snapshot!.registry.getById(id)!);
       if (items.some(item => item.riskTier === 'protected' || /(?:^|[\\/])\.agentbay-stage(?:[\\/]|$)/i.test(item.path))) {
@@ -785,7 +824,7 @@ export function createServer(options: ServerOptions = {}) {
         onConflict: body.onConflict === 'skip' ? 'skip' : 'version',
         stage: body.trashSourceAfterVerify === true, writeRedirectStub: body.writeRedirectStub === true,
         allowedRoots: snapshot.allowedRoots,
-      }, items, snapshot.registry);
+      }, items, snapshot.registry, confirmed);
       if (!job) return reply.code(409).send({ error: '所选文件已有未结束的归档任务，请查看任务中心' });
       pending = undefined;
       return reply.code(202).send({ job });
@@ -802,7 +841,7 @@ export function createServer(options: ServerOptions = {}) {
         onConflict: body.onConflict ?? 'version', writeRedirectStub: body.projectMaterials ? false : body.writeRedirectStub ?? true,
         trashSourceAfterVerify: body.trashSourceAfterVerify === true,
       }, snapshot.registry, ledger, {
-        projectRoot, allowedArchiveRoots: options.allowedArchiveRoots ?? [targetDir],
+        requireScannedVersion: true, projectRoot, allowedArchiveRoots: options.allowedArchiveRoots ?? [targetDir],
         allowedRoots: snapshot.allowedRoots, trashFn: options.trashFn,
       });
       const { archivedCount, skippedDedupeCount, skippedConflictCount, versionedCount, failedCount,
@@ -1140,10 +1179,11 @@ export function createServer(options: ServerOptions = {}) {
         if (!session || row.error !== undefined) continue;
         session.canonicalTitle = row.newTitle;
         session.isLocalAlias = row.isLocalAlias;
+        session.titleConfirmed = true;
       }
       snapshot.overview.unnamedSessions = snapshot.sessions.filter(s => !s.nativeTitle && !s.isLocalAlias && s.canonicalTitle === s.sessionId).length;
       return { ...result, results: result.results.map(row =>
-        row.error === undefined ? row : { ...row, error:
+        row.error === undefined ? row : { ...row, unverified:row.error.endsWith(' update pending'), error:
           row.error === 'Antigravity service required' ? '请打开 Antigravity 后重试' :
           row.error.endsWith(' update pending') ? '原工具尚未确认标题，请稍后重新扫描' :
           row.error === 'Codex thread not found' ? 'Codex 中找不到该会话' :

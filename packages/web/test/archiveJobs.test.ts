@@ -1,5 +1,6 @@
+import { portablePath } from '@agentbay/core';
 import assert from 'node:assert/strict';
-import { mkdtemp, rename, mkdir, writeFile, readFile, rm, realpath, readdir } from 'node:fs/promises';
+import { mkdtemp, rename, utimes, mkdir, writeFile, readFile, rm, realpath, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import test from 'node:test';
@@ -90,6 +91,28 @@ test('copy-only job preserves later edits, retries conflicts and never deletes p
   assert.equal((await wait(j.id)).status,'undone');
   assert.equal(await readFile(path.join(target,'1.md'),'utf8'),'file1');
   assert.equal(await readFile(path.join(dir,'0.md'),'utf8'),'file0');
+});
+
+test('a same-size replacement with restored mtime cannot be staged under the old selection', async t => {
+  const {dir, target, api, body, wait, recycled} = await fixture(t);
+  const file = path.join(dir, '0.md');
+  await utimes(file, 100, 100);
+  const scan = await api('scan', {});
+  await rename(file, path.join(dir, 'saved.md'));
+  await writeFile(file, 'other');
+  await utimes(file, 100, 100);
+  const selected = {...body, itemIds:[scan.items[0].itemId], trashSourceAfterVerify:true};
+  const direct = await api('archive', selected);
+  assert.equal(direct.failedCount, 1);
+  assert.equal(direct.trashedSourceCount, 0);
+  const {job} = await api('archive-jobs', selected, 202);
+  const done = await wait(job.id);
+  assert.equal(done.status, 'failed');
+  assert.equal(done.staged, 0);
+  assert.equal(await readFile(file, 'utf8'), 'other');
+  assert.equal(await readFile(path.join(dir, 'saved.md'), 'utf8'), 'file0');
+  await assert.rejects(readFile(path.join(target, '0.md')), {code:'ENOENT'});
+  assert.deepEqual(recycled, []);
 });
 
 test('cancel stops pending batches and an unrelated scan remains available', async t => {
@@ -332,4 +355,66 @@ test('version retirement refuses corrupt manifest without recycling anything',as
   assert.equal((await f.review(f.plan.token)).retired,0);
   assert.deepEqual(f.recycled,[]);
   assert.equal(await readFile(f.old,'utf8'),'file0');
+});
+
+test('a new destination collision after confirmation cannot silently redirect a queued copy',async t=>{
+  const {api,body,target,wait,dir}=await fixture(t);
+  const {files}=await api('archive-preview',body);
+  await api('archive-jobs',{...body,confirmedFiles:[]},400);
+  await mkdir(target);
+  await writeFile(path.join(target,'0.md'),'someone else');
+  const {job}=await api('archive-jobs',{...body,confirmedFiles:files,trashSourceAfterVerify:true},202);
+  assert.equal((await wait(job.id)).status,'failed');
+  assert.equal(await readFile(path.join(target,'0.md'),'utf8'),'someone else');
+  assert.equal(await readFile(path.join(dir,'0.md'),'utf8'),'file0');
+  assert.deepEqual((await readdir(target)).filter(f=>!f.startsWith('.agentbay')),['0.md']);
+});
+
+test('archive preview reports new, duplicate, update and conflict without writing',async t=>{
+  const {api,body,target,dir,wait,submit}=await fixture(t,1);
+  const first=await api('archive-preview',body);
+  assert.deepEqual(first.files.map((f:any)=>f.status),['new']);
+  assert.equal(first.files[0].itemId,body.itemIds[0]);
+  assert.equal(first.files[0].path,portablePath(path.join(target,'0.md')));
+  await assert.rejects(readdir(target),{code:'ENOENT'});
+  const job=await submit();
+  assert.equal((await wait(job.id)).copied,1);
+  const second=await api('archive-preview',body);
+  assert.deepEqual(second.files.map((f:any)=>f.status),['duplicate']);
+  assert.equal(second.files[0].path,portablePath(path.join(target,'0.md')));
+  await writeFile(path.join(dir,'0.md'),'updated');
+  const scan=await api('scan',{});
+  const item=scan.items.find((i:any)=>i.displayPath.endsWith('0.md'));
+  const third=await api('archive-preview',{...body,itemIds:[item.itemId]});
+  assert.equal(third.files[0].status,'update');
+  assert.equal(third.files[0].previousPath,portablePath(path.join(target,'0.md')));
+  assert.ok(third.files[0].path.includes('.v2.'));
+  assert.deepEqual((await readdir(target)).filter((name:string)=>!name.startsWith('.agentbay')),['0.md']);
+  await writeFile(path.join(target,'0.md'),'manual change');
+  const fourth=await api('archive-preview',{...body,itemIds:[item.itemId]});
+  assert.equal(fourth.files[0].status,'conflict');
+  assert.deepEqual((await readdir(target)).filter((name:string)=>!name.startsWith('.agentbay')),['0.md']);
+});
+
+test('archive preview detects same-batch collisions, skips on conflict and reports missing sources',async t=>{
+  const {api,body,target,dir}=await fixture(t,1);
+  await mkdir(path.join(dir,'a'));
+  await mkdir(path.join(dir,'b'));
+  await writeFile(path.join(dir,'a','same.md'),'one');
+  await writeFile(path.join(dir,'b','same.md'),'two');
+  const scan=await api('scan',{});
+  const ids=scan.items.filter((i:any)=>i.displayPath.endsWith('same.md')).map((i:any)=>i.itemId);
+  assert.equal(ids.length,2);
+  const preview=await api('archive-preview',{...body,itemIds:ids});
+  assert.deepEqual(preview.files.map((f:any)=>f.status),['new','conflict']);
+  assert.equal(preview.files[0].path,portablePath(path.join(target,'same.md')));
+  assert.ok(preview.files[1].path.includes('.v2.'));
+  const skip=await api('archive-preview',{...body,itemIds:ids,onConflict:'skip'});
+  assert.equal(skip.files[1].status,'skip');
+  await assert.rejects(readdir(target),{code:'ENOENT'});
+  const zero=scan.items.find((i:any)=>i.displayPath.endsWith('0.md'));
+  await rm(path.join(dir,'0.md'));
+  const missing=await api('archive-preview',{...body,itemIds:[zero.itemId]});
+  assert.equal(missing.files[0].status,'unavailable');
+  await assert.rejects(readdir(target),{code:'ENOENT'});
 });

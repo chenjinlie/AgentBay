@@ -3,7 +3,7 @@ import { createReadStream, renameSync, unlinkSync, writeFileSync } from 'node:fs
 import { link, lstat, mkdir, open, readdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { contains, type ScanRegistry } from './adapters.js';
+import { contains, scanIdentity, type ScanRegistry } from './adapters.js';
 import { createDryRunPlan, executeTrashClean } from './cleaner.js';
 import type { AgentBayLedger } from './ledger.js';
 import { assertSafeArchiveTargetDir, manifestPathFor, portablePath, readArchiveManifest, type ArchiveManifest } from './manifest.js';
@@ -13,6 +13,10 @@ import type { ArchiveManifestEntry, ArchiveRequest, LedgerEntry, ScanItem } from
 export { assertSafeArchiveTargetDir, portablePath, readArchiveManifest };
 
 export interface ArchiveOptions {
+  // Interactive selections bind to a scan. Programmatic copy-only callers may archive newer revisions.
+  requireScannedVersion?: boolean;
+  // A confirmation may narrow the computed destination, never choose one.
+  acceptsDestination?: (item: ScanItem, path: string, duplicate: boolean) => boolean;
   onPrepared?: (item: ScanItem, entry: ArchiveManifestEntry) => void;
   onCopied?: (item: ScanItem, entry: ArchiveManifestEntry) => void;
   onSkipped?: (item: ScanItem, reason: 'duplicate' | 'conflict') => void;
@@ -29,7 +33,9 @@ export async function digest(file: string) {
   return hash.digest('hex');
 }
 
-async function* filesUnder(file: string, roots: string[], directory: boolean): AsyncGenerator<string> {
+export async function* filesUnder(file: string, roots: string[], directory: boolean,
+  skip?: (file: string) => boolean): AsyncGenerator<string> {
+  if (skip?.(file)) return;
   assertPathWithinAllowedRoots(file, roots);
   await rejectSymlinkOrJunction(file);
   const stat = await lstat(file);
@@ -41,12 +47,12 @@ async function* filesUnder(file: string, roots: string[], directory: boolean): A
   for (const child of await readdir(file, { withFileTypes: true })) {
     if (/^\.agentbay(?:-stage)?$/i.test(child.name)) continue;
     if (child.isDirectory() || child.isFile()) {
-      yield* filesUnder(path.join(file, child.name), roots, child.isDirectory());
+      yield* filesUnder(path.join(file, child.name), roots, child.isDirectory(), skip);
     }
   }
 }
 
-async function existingDigest(file: string) {
+export async function existingDigest(file: string) {
   try {
     await rejectSymlinkOrJunction(file);
     if (!(await lstat(file)).isFile()) throw new Error('Unsafe destination');
@@ -56,14 +62,18 @@ async function existingDigest(file: string) {
   }
 }
 
+export function archiveTargetFile(dir: string, source: string, sha: string, version: number) {
+  const { name, ext, base } = path.parse(source);
+  return path.join(dir, version === 1 ? base : name + '.v' + version + '.' + sha.slice(0, 8) + ext);
+}
+
 async function destination(dir: string, source: string, sha: string, prior: string | undefined,
   conflict: ArchiveRequest['onConflict']) {
   if (prior && path.relative(dir, path.dirname(prior)) === '' && await existingDigest(prior) === sha) {
     return { file: prior, duplicate: true, versioned: false };
   }
-  const { name, ext, base } = path.parse(source);
   for (let version = 1; ; version++) {
-    const file = path.join(dir, version === 1 ? base : name + '.v' + version + '.' + sha.slice(0, 8) + ext);
+    const file = archiveTargetFile(dir, source, sha, version);
     const existing = await existingDigest(file);
     if (!existing || existing === sha) return { file, duplicate: !!existing, versioned: version > 1 };
     if (conflict === 'skip') return;
@@ -234,6 +244,8 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
     await rejectSymlinkOrJunction(path.dirname(result.manifestPath));
     await rejectSymlinkOrJunction(source);
     const before = await lstat(source,{bigint:true});
+    if ((options.requireScannedVersion || request.trashSourceAfterVerify) && item.scanIdentity && scanIdentity(await lstat(source)) !== item.scanIdentity)
+      throw new Error('Source changed since scan');
     const sha256 = await digest(source);
     op.sha256 = sha256;
     const prior = ledger.hasArchiveWithSha(projectId, source);
@@ -246,6 +258,8 @@ export async function archiveItems(request: ArchiveRequest, registry: ScanRegist
       options.onSkipped?.(item, 'conflict');
       return;
     }
+    if (options.acceptsDestination && !options.acceptsDestination(item, portablePath(dest.file), dest.duplicate))
+      throw new Error('Archive destination changed');
     op.targetPath = dest.file;
     ledger.recordLedger(op);
     const entry = {

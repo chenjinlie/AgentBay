@@ -1,3 +1,4 @@
+import { AgentBayLedger, portablePath } from '@agentbay/core';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, realpath, utimes } from 'node:fs/promises';
@@ -557,7 +558,7 @@ test('AC21: changing the archive destination writes only new files there and lea
   assert.equal(await readFile(path.join(targetA, 'one.md'), 'utf8'), 'one v1');
   const recordBefore = (await server.api('archives?projectId=' + projectId)).archives;
   assert.equal(recordBefore.length, 1);
-  assert.ok(recordBefore[0].archivedPath.endsWith('/one.md'));
+  assert.equal(recordBefore[0].archivedPath, portablePath(path.join(targetA, 'one.md')));
 
   // Switch the project's archive destination, add a new file and archive it.
   await server.api('projects/' + projectId + '/target', { archiveTargetDir: targetB });
@@ -576,8 +577,8 @@ test('AC21: changing the archive destination writes only new files there and lea
   // Both records stay traceable, and the old record still opens its old location.
   const records = (await server.api('archives?projectId=' + projectId)).archives;
   assert.equal(records.length, 2);
-  const oneRecord = records.find((r: any) => r.archivedPath.endsWith('/one.md'));
-  const twoRecord = records.find((r: any) => r.archivedPath.endsWith('/two.md'));
+  const oneRecord = records.find((r: any) => r.archivedPath === recordBefore[0].archivedPath);
+  const twoRecord = records.find((r: any) => r.archivedPath === portablePath(path.join(targetB, 'two.md')));
   assert.ok(oneRecord && twoRecord);
   assert.notEqual(oneRecord.archivedPath, twoRecord.archivedPath);
   const oldItem = scan.items.find((i: any) => i.displayPath === 'one.md');
@@ -802,7 +803,6 @@ test('AC14: native delete is disabled by default (403), limited to verified Work
   await mkdir(target);
   const { files, rootOverrides } = await threeToolSamples(homeDir);
   const wbId = 'workbuddy:' + uuids.workbuddy;
-  const deleteCalls: string[] = [];
   const deny = start({ token, homeDir, ledgerDbPath: path.join(homeDir, 'l1.sqlite'), allowedArchiveRoots: [homeDir], rootOverrides });
   t.after(async () => { await deny.close(); });
   await deny.api('scan', {});
@@ -812,7 +812,6 @@ test('AC14: native delete is disabled by default (403), limited to verified Work
     assert.equal(res.statusCode, 403, op + ': ' + res.body);
     assert.match(res.json().error, /原生删除尚未通过封档及客户端验证/);
   }
-  deleteCalls.length = 0;
   // Front-end disclosure: the cleanup panel states native delete is not open and never calls the routes.
   const cleanup = readFileSync(new URL('../src/assets/sessionCleanup.js', import.meta.url), 'utf8');
   assert.match(cleanup, /原生删除暂未开放/);
@@ -836,7 +835,8 @@ test('AC14: native delete is disabled by default (403), limited to verified Work
   // Batch cap: 21 distinct WorkBuddy session ids are rejected with 400 before anything runs.
   const many = Array.from({ length: 21 }, (_, i) => 'workbuddy:' + i);
   for (const op of ['delete-preview', 'delete', 'export', 'check']) {
-    const res = await server.inject('/api/conversations/' + op, { ids: many, days: 1, projectId: project.projectId });
+    const args = op.startsWith('delete') ? {days:1} : {projectId:project.projectId};
+    const res = await server.inject('/api/conversations/' + op, { ids: many, ...args });
     assert.equal(res.statusCode, 400, op);
     assert.match(res.json().error, /请选择有效对话/);
   }
@@ -847,12 +847,27 @@ test('AC14: native delete is disabled by default (403), limited to verified Work
   const preview = await server.api('conversations/delete-preview', { ids: [wbId], days: 1 });
   assert.equal(preview.items.length, 1);
   assert.equal(preview.items[0].id, wbId);
-  const removed = await server.api('conversations/delete', { ids: [wbId], token: preview.token });
+  const other = '77777777-0000-4000-8000-000000000007';
+  const index = new DatabaseSync(path.join(homeDir, 'wb', 'workbuddy.db'));
+  try {
+    index.prepare("INSERT INTO sessions VALUES (?,'other',null,'demo',null,'completed',0,0)").run(other);
+    index.prepare("UPDATE sessions SET last_activity_at=? WHERE id=?").run(Date.now(), uuids.workbuddy);
+    const stale = { ids: [wbId], token: preview.token };
+    const blocked = await server.api('conversations/delete', stale);
+    assert.equal(blocked.results[0].deleted, false);
+    assert.equal(index.prepare('SELECT count(*) AS n FROM sessions WHERE deleted_at IS NOT NULL').get()?.n, 0);
+    index.prepare("UPDATE sessions SET last_activity_at=0 WHERE id=?").run(uuids.workbuddy);
+    await server.api('conversations/delete', stale, 409);
+  } finally { index.close(); }
+  const fresh = await server.api('conversations/delete-preview', { ids: [wbId], days: 1 });
+  const removed = await server.api('conversations/delete', { ids: [wbId], token: fresh.token });
   assert.equal(removed.results[0].deleted, true, JSON.stringify(removed));
   // Per-item recheck: a second session added after the preview is never touched.
   const db = new DatabaseSync(path.join(homeDir, 'wb', 'workbuddy.db'), { readOnly: true });
   try {
-    assert.ok(db.prepare('select deleted_at from sessions').get()?.deleted_at);
+    const state = db.prepare('select deleted_at from sessions where id=?');
+    assert.ok(state.get(uuids.workbuddy)?.deleted_at);
+    assert.equal(state.get(other)?.deleted_at, null);
   } finally { db.close(); }
 });
 
@@ -937,13 +952,18 @@ test('AC16: a partial recycle-bin failure or an interrupted job stops the batch,
   await mkdir(dir);
   for (const name of ['one', 'two', 'three']) await writeFile(path.join(dir, name + '.md'), name + ' v1');
   const trashed: string[] = [];
-  let failOn: string | undefined;
+  const bin = path.join(homeDir, 'synthetic-bin');
+  await mkdir(bin);
+  const attempts: string[] = [];
   const server = start({
     token, homeDir, ledgerDbPath: path.join(homeDir, 'ledger.sqlite'), allowedArchiveRoots: [homeDir],
     trashFn: async (files: string[]) => {
-      if (files.some(f => f.endsWith(failOn ?? ''))) throw new Error('recycle bin unavailable');
-      trashed.push(...files);
-      for (const file of files) await rm(file);
+      for (const file of files) {
+        attempts.push(path.basename(file));
+        if (path.basename(file) === 'two.md') throw new Error('recycle bin unavailable');
+        await rename(file, path.join(bin, path.basename(file)));
+        trashed.push(file);
+      }
     },
   });
   t.after(async () => { await server.close(); await rm(homeDir, { recursive: true, force: true }); });
@@ -959,7 +979,6 @@ test('AC16: a partial recycle-bin failure or an interrupted job stops the batch,
   scan = await server.api('scan', {});
   const ids = ['one.md', 'two.md', 'three.md'].map(name => names(scan)[name]) as string[];
   // Partial failure: the second item fails, the batch stops, and the first item's result is still reviewable in the ledger.
-  failOn = 'two.md';
   const plan = await server.api('dry-run', { itemIds: ids, allowConfirmItems: true });
   assert.ok(plan.items.every((row: any) => row.action === 'trash_clean'));
   const result = await server.api('clean', { planId: plan.planId, allowConfirmItems: true });
@@ -976,14 +995,28 @@ test('AC16: a partial recycle-bin failure or an interrupted job stops the batch,
   // Replay is refused, and a new preview only sees the remaining items.
   await server.api('clean', { planId: plan.planId, allowConfirmItems: true }, 409);
   await assert.rejects(readFile(path.join(dir, 'one.md')), /ENOENT/);
-  // Interrupted job after restart: the pending archive-job ledger has nothing auto-resumed, and the files stay.
+  // Restart after partial failure must not replay the failed move or the skipped item.
   const jobs = await server.api('archive-jobs');
   assert.deepEqual(jobs.jobs.filter((j: any) => j.status === 'running' || j.status === 'queued'), []);
   assert.deepEqual((await readdir(dir)).filter(f => !f.endsWith('.archived.md')).sort(), ['three.md', 'two.md']);
+  // Reproduce a crash with a real persisted 'running' job and one pending move.
+  await server.close();
+  const saved = new AgentBayLedger(path.join(homeDir, 'ledger.sqlite'));
+  try {
+    const now = new Date().toISOString();
+    const job = {id:'interrupted', status:'running', projectId, projectName:'Ac16', targetDir:target,
+      onConflict:'version', writeRedirectStub:false, stage:true, allowedRoots:[dir], createdAt:now, updatedAt:now};
+    const item = {...scan.items.find((i: any) => i.itemId === ids[2]), path:path.join(dir, 'three.md')};
+    saved.saveArchiveJob(job.id, JSON.stringify(job), [{itemId:item.itemId, data:JSON.stringify({item,status:'pending'})}]);
+  } finally { saved.close(); }
   await server.restart();
   const after = await server.api('archive-jobs');
-  assert.deepEqual(after.jobs.filter((j: any) => j.status === 'running' || j.status === 'queued'), []);
-  assert.deepEqual(await server.api('scan', {}).then((s: any) => names(s).then?.((x: any) => x)), undefined);
+  assert.deepEqual(after.jobs.map((j: any) => [j.id, j.status, j.processed]), [['interrupted', 'paused', 0]]);
+  assert.deepEqual(attempts, ['one.md', 'two.md']);
+  assert.equal(await readFile(path.join(bin, 'one.md'), 'utf8'), 'one v1');
+  assert.equal(trashed.length, 1);
+  const persisted = (await server.api('ledger')).entries.filter((e: any) => e.opType === 'trash_clean');
+  assert.deepEqual(persisted.map((e: any) => e.status).sort(), ['completed', 'failed']);
   const rescan = await server.api('scan', {});
   assert.deepEqual(Object.keys(names(rescan)).sort(), ['three.md', 'two.md']);
 });
@@ -1022,7 +1055,6 @@ test('AC22: the legacy handoff entry names the chosen session, copies its conten
   assert.match(missing.markdown, /原件缺失.*report\.md/);
   assert.equal(missing.card.originals[0].state, 'missing');
   // MCP regression: lookup and index rebuild from the same ledger file.
-  const { AgentBayLedger } = await import('@agentbay/core');
   const { listArchives, lookupFile, rebuildProjectIndex } = await import('@agentbay/mcp/dist/tools.js');
   const mcpLedger = new AgentBayLedger(path.join(homeDir, 'ledger.sqlite'));
   try {
@@ -1037,12 +1069,14 @@ test('AC22: the legacy handoff entry names the chosen session, copies its conten
     assert.equal(lookup[0].archivedAt, serverArchives[0].archivedAt);
     assert.ok(!Array.isArray(listArchives(mcpLedger)));
   } finally { mcpLedger.close(); }
-  const rebuilt = rebuildProjectIndex(new AgentBayLedger(':memory:'), [target]);
-  assert.equal(rebuilt, 1);
+  const recovered = new AgentBayLedger(':memory:');
+  try {
+    assert.equal(rebuildProjectIndex(recovered, [target]), 1);
+    assert.equal(lookupFile(recovered, projectId, 'report').length, 1);
+  } finally { recovered.close(); }
 });
 
 test('AC22 (MCP): discovery hides paths, lookup is project-scoped and index rebuild requires explicit directories', async t => {
-  const { AgentBayLedger } = await import('@agentbay/core');
   const { listArchives, lookupFile, rebuildProjectIndex } = await import('@agentbay/mcp/dist/tools.js');
   const ledger = new AgentBayLedger(':memory:');
   t.after(() => ledger.close());

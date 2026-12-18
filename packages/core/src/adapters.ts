@@ -56,7 +56,13 @@ interface AdapterOptions extends ScanOptions {
 const defaultRules = path.resolve(import.meta.dirname, '../../../rules');
 const archiveFolders = /(^|\/)(brain|sessions|attachments|plans|generated_images|file-history|workspace)\//i;
 
+// A path and an ISO timestamp do not distinguish a restored or substituted file.
+export function scanIdentity(stat: import('node:fs').Stats) {
+  return [stat.dev, stat.ino, stat.birthtimeMs, stat.ctimeMs, stat.mtimeMs, stat.size].join(':');
+}
+
 interface Entry {
+  identity?: string;
   file: string;
   size: number;
   mtime: number;
@@ -74,7 +80,7 @@ const internalData = /^(?:\.system_generated|blobs|file-history|node_modules)$/i
 async function summarize(dir: string, needsArchive?: ArchiveCheck): Promise<Entry> {
   const hash = createHash('sha256');
   let size = 0, count = 0, mtime = -Infinity, incomplete = false, warning = false;
-  let single: string | undefined;
+  let single: string | undefined, identity: string | undefined;
   const pending = [dir];
   while (pending.length) {
     const batch = pending.splice(-16);
@@ -111,13 +117,14 @@ async function summarize(dir: string, needsArchive?: ArchiveCheck): Promise<Entr
         size += stat.size;
         count++;
         single = chunk[j];
+        identity = scanIdentity(stat);
         mtime = Math.max(mtime, stat.mtimeMs);
         hash.update(chunk[j] + '\0' + stat.size + ':' + stat.mtimeMs + '\0');
         warning ||= needsArchive?.(chunk[j]) ?? false;
       }
     }
   }
-  return { single, file: dir, size, count, mtime, digest: hash.digest('hex'), incomplete, warning };
+  return { single, identity, file: dir, size, count, mtime, digest: hash.digest('hex'), incomplete, warning };
 }
 
 async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: ArchiveCheck,
@@ -138,7 +145,7 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
       const file = path.join(dir, name);
       if (info?.isFile()) {
         if (await isRedirectStub(file)) continue;
-        yield { file, size: info.size, mtime: info.mtimeMs };
+        yield { file, size: info.size, mtime: info.mtimeMs, identity: scanIdentity(info) };
       } else if (info?.isDirectory()) {
         const rel = path.relative(root, file).split(path.sep).join('/');
         const rule = classifyRelativePath(rel, rules);
@@ -169,7 +176,7 @@ async function* walk(root: string, rules: ToolRuleFile['rules'], needsArchive: A
           const group = await summarize(file, archiveFolders.test(rel + '/') ? needsArchive : undefined);
           if (group.incomplete) onPartial();
           if (group.count === 1 && (rule.riskTier === 'safe' || rule.category === 'backup') && group.single) {
-            yield { file: group.single, size: group.size, mtime: group.mtime };
+            yield { file: group.single, size: group.size, mtime: group.mtime, identity: group.identity };
           } else if (group.count) yield group;
         } else {
           yield* walk(root, rules, needsArchive, file, onPartial);
@@ -661,7 +668,7 @@ async function* verifiedArtifacts(candidates: Map<string, IndexedArtifact>, tool
         const displayPath = inWorkspace || displayRoot === homeDir
           ? path.relative(displayRoot, file).split(path.sep).join('/')
           : path.win32.basename(root) + '/' + path.basename(file);
-        return { file, sessionId, cwd, root, displayPath, sizeBytes: stat.size,
+        return { file, sessionId, cwd, root, displayPath, sizeBytes: stat.size, identity: scanIdentity(stat),
           modifiedAt: new Date(stat.mtimeMs).toISOString(), updatedAt: new Date(timestamp || stat.mtimeMs).toISOString() };
       } catch { return; }
     }));
@@ -830,6 +837,7 @@ abstract class FileAdapter implements ToolAdapter {
         items.push(registry.register({
           toolId: this.toolId, path: file, displayPath: rel, sizeBytes: size,
           ...(count ? { fileCount: count, isDirectoryGroup: true } : {}),
+          ...(!count && entry.identity ? { scanIdentity: entry.identity } : {}),
           ...(Number.isFinite(mtime) && mtime > 0 ? { modifiedAt: new Date(mtime).toISOString() } : {}),
           riskTier, category, sessionId, locked, projectIds: [...new Set(projectIds)],
           unarchivedWarning: entry.warning ?? (archiveFolders.test(rel) && needsArchive(file)),
@@ -873,7 +881,7 @@ abstract class FileAdapter implements ToolAdapter {
       sessions.set(sessionId, session);
       this.artifactRoots.add(root);
       items.push(registry.register({
-        toolId: this.toolId, path: file, displayPath, sizeBytes, modifiedAt, isWorkspaceFile: true,
+        toolId: this.toolId, path: file, displayPath, sizeBytes, modifiedAt, scanIdentity: artifact.identity, isWorkspaceFile: true,
         riskTier: 'history', category: 'artifacts', sessionId, locked: false, projectIds: session.projectIds,
         unarchivedWarning: needsArchive(file),
       }));
@@ -929,7 +937,7 @@ async function* workspaceFiles(root: string, excluded: string[], partial: () => 
     } else if (entry.isFile()) {
       const stat = await lstat(file).catch(() => undefined);
       if (stat?.isFile() && !await isRedirectStub(file)) {
-        yield { file, size: stat.size, mtime: stat.mtimeMs };
+        yield { file, size: stat.size, mtime: stat.mtimeMs, identity: scanIdentity(stat) };
       }
     }
   }
@@ -1024,7 +1032,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     const projectId = projectKey(root);
     projects.set(projectId, { projectId, name, isScanDir: true, itemCount: 0, sizeBytes: 0, sessionCount: 0 });
     let count = 0;
-    for await (const { file, size, mtime } of workspaceFiles(root, excluded, () => partialProjects.add(projectId))) {
+    for await (const { file, size, mtime, identity } of workspaceFiles(root, excluded, () => partialProjects.add(projectId))) {
       if (++count > 5000) { partialProjects.add(projectId); break; }
       const existing = indexed.get(pathKey(file));
       if (existing) {
@@ -1036,7 +1044,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
         registry.register({
           toolId: 'workspace', path: file, displayPath: path.relative(root, file).split(path.sep).join('/'),
           riskTier: 'history', category: 'project_docs', projectId, projectIds: [projectId], locked: false,
-          sizeBytes: size, modifiedAt: new Date(mtime).toISOString(),
+          sizeBytes: size, scanIdentity: identity, modifiedAt: new Date(mtime).toISOString(),
           unarchivedWarning: !options.ledger?.hasArchive('workspace', file),
         }, item => projectLocked(item.projectIds ?? [projectId]));
       }
@@ -1052,10 +1060,16 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     for (const session of sessions) {
       const alias = aliases.get(session.toolId + ':' + session.sessionId);
       if (!alias) continue;
-      if (!alias.isLocalAlias && session.nativeTitle && session.nativeTitle !== alias.nativeTitle) continue;
+      if (session.nativeTitle) {
+        const matchesNative = alias.isLocalAlias
+          ? session.nativeTitle === alias.nativeTitle || session.nativeTitle === alias.canonicalTitle
+          : session.nativeTitle === alias.canonicalTitle;
+        if (!matchesNative) continue;
+      }
       session.canonicalTitle = alias.canonicalTitle;
       session.isLocalAlias = alias.isLocalAlias;
-      session.nativeTitle ||= alias.nativeTitle;
+      if (alias.nativeTitle) session.nativeTitle = alias.nativeTitle;
+      session.titleConfirmed = true;
     }
     await detectStaleArchives(items, options.ledger);
   }

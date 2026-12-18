@@ -12,7 +12,7 @@ function redact(value: string): string {
 }
 
 export function displayItem(item: ScanItem) {
-  const { path: source, displayPath, ...fields } = item;
+  const { path: source, displayPath, scanIdentity, ...fields } = item;
   const relative = displayPath?.replaceAll('\\', '/');
   return {
     ...fields,

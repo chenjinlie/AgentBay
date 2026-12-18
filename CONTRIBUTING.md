@@ -105,3 +105,7 @@ npm test
 - Do not add a new `toolId` without first updating the schema and the core adapter/classifier support.
 - Do not add CORS headers, network binds other than `127.0.0.1`, or code that mutates a supported tool's SQLite database.
 - Do not include secrets, tokens, personal usernames, or local drive paths in issues, tests, fixtures, or documentation.
+
+## 提交说明
+
+提交标题和正文使用中文，写明改了什么、影响哪些操作。命令、代码标识符和产品名称保留原文。

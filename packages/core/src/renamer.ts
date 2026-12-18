@@ -444,7 +444,7 @@ function nativeWriters(bridges: RenameBridges): Partial<Record<ToolId, RenameWri
 export function previewTemplateRenames(sessions: SessionRecord[], options: RenameOptions = {}) {
   const template = options.template?.trim() || '{MMDD}|{type}|{topic}';
   const native = nativeWriters(options);
-  return sessions.map(({ toolId, sessionId, nativeTitle, canonicalTitle, suggestedTopic, updatedAt, createdAt }) => {
+  return sessions.map(({ toolId, sessionId, nativeTitle, canonicalTitle, titleConfirmed, suggestedTopic, updatedAt, createdAt }) => {
     const override = options.overrides?.[toolId + ':' + sessionId] ?? options.overrides?.[sessionId];
     const cleaned = [canonicalTitle, nativeTitle, suggestedTopic]
       .map(value => value?.trim() === sessionId ? '' : value?.replace(UUID_RE, '').trim())
@@ -453,6 +453,7 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
     const hasRealTopic = !!(override?.customTitle?.trim() || override?.topic?.trim() || cleaned.length);
     const canonical = canonicalTitle?.trim() ?? '';
     const alreadyFormatted = canonical !== sessionId && /^\d{4}[|｜][^|｜]+[|｜].+$/.test(canonical);
+    const confirmed = !!titleConfirmed;
     const formatted = /^\d{4}[|｜]([^|｜]+)[|｜](.+)$/.exec(title);
     const fields = {
       MMDD: monthDay(createdAt || updatedAt),
@@ -466,7 +467,8 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
       : '';
     return {
       toolId, sessionId, nativeTitle, currentCanonicalTitle: canonicalTitle, proposedTitle,
-      hasRealTopic, alreadyFormatted, needsConfirmation: !hasRealTopic || !Number.isFinite(Date.parse(createdAt || updatedAt)),
+      hasRealTopic, alreadyFormatted: alreadyFormatted || confirmed, titleConfirmed: confirmed,
+      needsConfirmation: !hasRealTopic || !Number.isFinite(Date.parse(createdAt || updatedAt)),
       willNativeRename: !!native[toolId],
     };
   });
