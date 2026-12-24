@@ -10,6 +10,21 @@
 
 用 AgentBay，你可以从「门店盘点」这个项目找起。先翻出当时的问答，再对比两版说明，把确认过的版本存到自己的归档目录。下次换个助手继续改程序，也可以把当时的决定和没做完的事一起带过去。
 
+> [!IMPORTANT]
+> **首次扫描前，请先保护自己的记忆文件。** 如果你把助手规则、笔记或长期记忆放在自定义目录，先按下方说明加保护标记。尤其在启用「校验后同盘暂存原件」前，请确认预览中没有其他工具依赖的文件。
+
+### 保护自定义记忆目录
+
+在需要保留的目录内创建空文件 `.agentbay-protect`，然后重新扫描。例如，假设你的笔记已经保存在 `D:\Notes`，请把下面的路径换成自己的目录，在 PowerShell 中执行一次。
+
+```powershell
+New-Item -ItemType File -Path 'D:\Notes\.agentbay-protect'
+```
+
+该目录和所有下级目录都受保护，包括从更深的子目录开始扫描。移除自建标记并重新扫描可解除自定义保护。请将归档目标设在保护区外。
+
+默认保护路径段 `projects/记忆`、`projects/memory`、`.codex/memories`、`.memory-runtime`、`.agentbay-memory` 和文件名 `AGENTS.md`、`MEMORY.md`、`CLAUDE.md`、`GEMINI.md`。自定义路径需主动标记。保护用于工作区文件扫描、文件归档和回收站清理，旧计划执行时也会复查。它不限制其他程序读取，不会自动恢复已归档文件。请先停止正在进行的操作再调整标记。旧版本需要更新并重启。
+
 ### 第一次使用
 
 1. 在 Windows 上安装 [Node.js 24 或更高版本](https://nodejs.org/) 和随附的 npm。下载并解压完整仓库，或用 Git 克隆到本机。
@@ -28,6 +43,7 @@ AgentBay 根据对话记录里的工作目录归集项目，再结合工具记�
 | 你想做什么 | 在哪里操作 | 操作结果 |
 | --- | --- | --- |
 | 找到当时的决定 | 在「对话管理」搜索标题，点「阅读问答」或「关联文件」 | 可以回看问答和关联文件。改名后也能用 AgentBay 记录过的原标题搜索 |
+| 批量整理对话标题 | 在「对话管理」筛选后点「批量改名」，选择「仅待规范对话」或「全部匹配对话」，再点「生成改名预览」 | 可逐条修改和勾选。确认后查看每条结果，核对原工具是否已更新 |
 | 确认哪一版说明可用 | 在项目中点「对比版本」，选两份文件，再点「开始对比」 | 逐行查看新增和删除的内容。支持 512 KiB 以内的 UTF-8 文本和 Markdown 文件（`.txt`、`.md`、`.markdown`） |
 | 保存一份项目资料 | 设置项目归档位置，点「归档项目资料」，核对勾选项和目标路径，再确认复制 | 默认保留原件，复制后校验文件内容。同名但内容不同的文件可以分别保留 |
 | 看哪些文件归档成功了 | 打开「任务与记录」，查看每一项的结果 | 可以重试失败项，符合条件的归档任务也可以撤销 |
@@ -35,17 +51,19 @@ AgentBay 根据对话记录里的工作目录归集项目，再结合工具记�
 
 续聊包里会列出文件路径。新助手如果无法访问这些路径，你仍需把相关文件提供给它。只想接着一条对话往下聊时，在「对话管理」点「生成续聊包」即可。
 
+### 换助手时，怎么把进度带过去？
+
+**偶尔交接一次**，用「组合续聊包」。你可以先检查内容，再把选中的问答、决定和待办交给下一个助手。
+
+**经常在 Codex 和 WorkBuddy 之间切换**，可以为一个项目启用「项目共享记忆」。例如，在 Codex 里说「请记住月末盘点的初稿已完成，下一步复核库存差异」，再到 WorkBuddy 打开同一个项目，说「接着做月末盘点，先告诉我上次做到哪里」。首次使用时，核对另一端能否读到刚才的决定和下一步。
+
+普通启动默认关闭共享。按[项目共享记忆安装说明](scripts/project-memory/README.md)为选定项目安装两个项目级 Skill，绑定项目启动服务，并在两个客户端分别新建会话。记忆以明文 Markdown 保存，按项目路径区分。移动目录前请先备份，生成的本机脚本不要提交到 Git。
+
 ### 归档时怎么选？
 
 只整理一个项目时，用「归档项目资料」。选择「明确产出」会预选来源明确、只属于该项目的新增或更新文档。选「全部项目资料」会扩大候选范围，默认仍只勾选新增或更新的文档。图片、代码等需要手动勾选，也可以用「自定义选择」逐份挑选。
 
 想一次处理多个项目时，去「工作台」点「开始整理」。清单里可以分别选择对话改名、将问答保存为 Markdown、复制项目文件。默认不勾选任何项目，确认后才执行。这一步不会清理文件，也不会调用模型。
-
-### 保护自定义记忆目录
-
-在需要保留的目录内创建空文件 `.agentbay-protect`，然后重新扫描。例如在 PowerShell 中运行 `New-Item -ItemType File -Path 'D:\Notes\.agentbay-protect'`。该目录和所有下级目录都受保护，包括从更深的子目录开始扫描。移除自建标记并重新扫描可解除自定义保护。请将归档目标设在保护区外。
-
-默认保护路径段 `projects/记忆`、`projects/memory`、`.codex/memories`、`.memory-runtime`、`.agentbay-memory` 和文件名 `AGENTS.md`、`MEMORY.md`、`CLAUDE.md`、`GEMINI.md`。自定义路径需主动标记。保护用于工作区文件扫描、文件归档和回收站清理，旧计划执行时也会复查。它不限制其他程序读取，不会自动恢复已归档文件。请先停止正在进行的操作再调整标记。旧版本需要更新并重启。
 
 ### 换硬盘或清理空间
 
@@ -87,6 +105,15 @@ Imagine you discussed inventory rules in WorkBuddy, updated the import script in
 
 Open the project in AgentBay to find the discussion, compare drafts and archive the version you trust. You can also prepare a handoff for another assistant.
 
+> [!IMPORTANT]
+> **Protect custom memory folders before your first scan.** Mark folders containing assistant rules, notes or persistent memory. Before opting to stage originals, check the preview for files that other tools need at their current paths.
+
+### Protect custom memory folders
+
+Create an empty `.agentbay-protect` file in the folder to retain, then rescan. The whole subtree is protected even when scanning from a nested folder. Keep archive destinations outside the tree. Remove the marker and rescan to lift custom protection.
+
+Built-in path segments are `projects/记忆`, `projects/memory`, `.codex/memories`, `.memory-runtime`, and `.agentbay-memory`. Reserved names are `AGENTS.md`, `MEMORY.md`, `CLAUDE.md`, and `GEMINI.md`. Mark other locations explicitly. Protection covers workspace file scans, file archiving and trash cleanup, including execution of saved plans. It does not control other readers or restore previous archives. Stop active jobs before changing markers. Upgrade and restart older builds.
+
 ### Get started on Windows
 
 1. Install [Node.js 24 or later](https://nodejs.org/) with npm. Clone the repository or download and extract the full ZIP.
@@ -103,6 +130,7 @@ AgentBay groups conversations by their recorded working directory and uses tool 
 | Goal | Steps |
 | --- | --- |
 | Find a decision | Search titles in **对话管理**. Open **阅读问答** to read the exchange or **关联文件** to inspect linked files. Search includes previous titles recorded by AgentBay. |
+| Rename conversations in bulk | Filter in **对话管理** and choose **批量改名**. Preview titles for conversations needing standardization or apply a custom template to all matches. Edit and select rows before confirming, then check each result for native write-back. |
 | Compare drafts | In a project, choose **对比版本**, select two files and click **开始对比**. The line-by-line comparison supports UTF-8 `.txt`, `.md` and `.markdown` files up to 512 KiB each. |
 | Archive files | Set an archive folder and open **归档项目资料**. Review the selection and destination before confirming. AgentBay verifies copies, keeps originals by default and can retain distinct versions under the same original name. |
 | Check results | In **任务与记录**, inspect individual results, retry failed items or undo eligible archive jobs. |
@@ -110,17 +138,19 @@ AgentBay groups conversations by their recorded working directory and uses tool 
 
 A handoff references local paths. If the next assistant cannot access them, provide the files separately. For a single conversation, use **生成续聊包** in **对话管理**.
 
+### Pick a handoff method
+
+For a one-time handoff, use **组合续聊包** to review exactly what you will paste into the next chat.
+
+For recurring work across Codex and WorkBuddy, enable **项目共享记忆** for a specific project. Ask one assistant to remember a decision and the next step. Open the same project in the other client and ask it to resume. Check that it recalls both details.
+
+Shared memory is off by default. Follow the [setup guide](scripts/project-memory/README.md) to install two project-level skills, start a project-bound service and open a fresh session in each client. Records are plain Markdown keyed by project path. Back them up before moving the project and keep generated machine-specific scripts out of Git.
+
 ### Choose an archive workflow
 
 For one project, **明确产出** preselects new or changed documents with a known source in that project alone. **全部项目资料** broadens the selection but still preselects only new or changed documents. Select code and images manually or use **自定义选择** to pick individual files.
 
 For several projects, click **开始整理** on the dashboard. Select the title changes, Markdown transcripts and file copies you want, then review and confirm. Nothing is selected by default. This workflow performs no cleanup and makes no model calls.
-
-### Protect custom memory folders
-
-Create an empty `.agentbay-protect` file in the folder to retain, then rescan. The whole subtree is protected even when scanning from a nested folder. Keep archive destinations outside the tree. Remove the marker and rescan to lift custom protection.
-
-Built-in path segments are `projects/记忆`, `projects/memory`, `.codex/memories`, `.memory-runtime`, and `.agentbay-memory`. Reserved names are `AGENTS.md`, `MEMORY.md`, `CLAUDE.md`, and `GEMINI.md`. Mark other locations explicitly. Protection covers workspace file scans, file archiving and trash cleanup, including execution of saved plans. It does not control other readers or restore previous archives. Stop active jobs before changing markers. Upgrade and restart older builds.
 
 ### Move archives and manage disk space
 
