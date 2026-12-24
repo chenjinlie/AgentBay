@@ -45,6 +45,21 @@ async function fixture(t: test.TestContext, n = 1) {
   return {submit,action,wait,api,dir,target,body,restart,recycled,options};
 }
 
+test('different names with identical content are flagged in preview and preserved after repeat jobs', async t => {
+  const {dir,target,api,body,wait} = await fixture(t,2);
+  await writeFile(path.join(dir,'1.md'),'file0');
+  const snapshot = await api('scan',{});
+  const params = {...body,itemIds:snapshot.items.map((i:{itemId:string})=>i.itemId)};
+  const preview = await api('archive-preview',params);
+  assert.match(preview.files[1].sameContentName,/^[01]\.md$/);
+  const run = async () => wait((await api('archive-jobs',params,202)).job.id);
+  assert.equal((await run()).copied,2);
+  assert.equal((await run()).skipped,2);
+  for (const name of ['0.md','1.md']) assert.equal(await readFile(path.join(target,name),'utf8'),'file0');
+  const after = await api('archive-preview',{...params,itemIds:[params.itemIds[0]]});
+  assert.ok(after.files[0].sameContentName);
+});
+
 test('queued archive is nonblocking, resumable, deduplicated and undo restores originals after restart', async t => {
   const {submit, action,wait,api,body,dir,target,restart} = await fixture(t, 24);
   const j = await submit(true);
@@ -72,6 +87,27 @@ test('queued archive is nonblocking, resumable, deduplicated and undo restores o
   assert.equal(await readFile(path.join(dir,'0.md'),'utf8'),'file0');
   await assert.rejects(readFile(path.join(target,'0.md')));
   assert.equal((await api('scan',{})).archivedCount,0);
+});
+
+test('undo after restart preserves a second source committed to the manifest before indexing', async t => {
+  const {submit,action,wait,target,restart,dir} = await fixture(t);
+  const first = await submit();
+  assert.equal((await wait(first.id)).copied,1);
+  const {manifestPathFor}=await import('../../core/dist/manifest.js');
+  const file = manifestPathFor(target);
+  const manifest = JSON.parse(await readFile(file,'utf8'));
+  manifest.entries.push({...manifest.entries[0],toolId:'codex',sessionId:'second'});
+  await writeFile(file,JSON.stringify(manifest));
+  await restart();
+  await action(first.id,'undo');
+  const result = await wait(first.id);
+  assert.equal(result.status,'undone');
+  assert.equal(result.files[0].error,'共用副本已保留');
+  assert.equal(await readFile(path.join(target,'0.md'),'utf8'),'file0');
+  assert.equal(await readFile(path.join(dir,'0.md'),'utf8'),'file0');
+  const entries = JSON.parse(await readFile(file,'utf8')).entries;
+  assert.equal(entries.length,1);
+  assert.equal(entries[0].sessionId,'second');
 });
 
 test('copy-only job preserves later edits, retries conflicts and never deletes preexisting duplicates', async t => {
@@ -433,4 +469,58 @@ test('archive preview detects same-batch collisions, skips on conflict and repor
   const missing=await api('archive-preview',{...body,itemIds:[zero.itemId]});
   assert.equal(missing.files[0].status,'unavailable');
   await assert.rejects(readdir(target),{code:'ENOENT'});
+});
+
+test('staged synthetic xlsx writes a stub with the verified archive path and sha256, and undo keeps the stub',async t=>{
+  const {api,body,dir,target,wait,action}=await fixture(t);
+  const source=path.join(dir,'book.xlsx');
+  const content=Buffer.concat([Buffer.from([0x50,0x4b,0x03,0x04,0x14,0x00,0x00,0x00]),Buffer.from('synthetic xlsx')]);
+  await writeFile(source,content);
+  const scan=await api('scan',{});
+  const item=scan.items.find((i:any)=>i.displayPath.endsWith('book.xlsx'));
+  assert.ok(item);
+  const {job}=await api('archive-jobs',{...body,itemIds:[item.itemId],writeRedirectStub:true,trashSourceAfterVerify:true},202);
+  const done=await wait(job.id);
+  assert.equal(done.status,'completed');
+  assert.equal(done.staged,1);
+  assert.equal(done.files[0].status,'staged');
+  const record=(await api('archives?projectId='+body.projectId)).archives
+    .find((r:any)=>r.archivedPath===portablePath(path.join(target,'book.xlsx')));
+  assert.ok(record);
+  const stubPath=path.join(dir,'book.xlsx.archived.md');
+  const stub=await readFile(stubPath,'utf8');
+  assert.match(stub,new RegExp(record.sha256,'i'));
+  assert.ok(stub.replace(/\\\\/g,'\\').replaceAll('\\','/').includes(record.archivedPath));
+  await assert.rejects(readFile(source),{code:'ENOENT'});
+  await action(job.id,'undo');
+  const undone=await wait(job.id);
+  assert.equal(undone.status,'undone');
+  assert.deepEqual(await readFile(source),content);
+  assert.equal(await readFile(stubPath,'utf8'),stub);
+  await assert.rejects(readFile(path.join(target,'book.xlsx')),{code:'ENOENT'});
+});
+
+test('staging without the stub option creates no redirect stub',async t=>{
+  const {api,body,dir,wait}=await fixture(t);
+  const {job}=await api('archive-jobs',{...body,writeRedirectStub:false,trashSourceAfterVerify:true},202);
+  const done=await wait(job.id);
+  assert.equal(done.status,'completed');
+  assert.equal(done.staged,1);
+  assert.deepEqual((await readdir(dir)).filter(name=>name.endsWith('.archived.md')),[]);
+});
+
+test('a stub write failure records the error and leaves the original source un-staged',async t=>{
+  const {api,body,dir,target,wait}=await fixture(t);
+  const scan=await api('scan',{});
+  const stubPath=path.join(dir,'0.md.archived.md');
+  await mkdir(stubPath);
+  const {job}=await api('archive-jobs',{...body,itemIds:scan.items.map((i:any)=>i.itemId),
+    writeRedirectStub:true,trashSourceAfterVerify:true},202);
+  const done=await wait(job.id);
+  assert.equal(done.status,'failed');
+  assert.equal(done.staged,0);
+  assert.equal(done.files[0].status,'failed');
+  assert.match(done.files[0].error,/搬家纸条写入失败/);
+  assert.equal(await readFile(path.join(dir,'0.md'),'utf8'),'file0');
+  assert.equal(await readFile(path.join(target,'0.md'),'utf8'),'file0');
 });

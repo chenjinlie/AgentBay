@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --experimental-strip-types --test test/archiveUndo.test.ts test/fastcopy.test.ts test/security.test.ts test/m1.test.ts test/m2.test.ts test/m3.test.ts test/adapters.test.ts test/ledgerPhase1.test.ts test/p0Manifest.test.ts",
+    "test": "npm run build && node --experimental-strip-types --test test/renamerRegression.test.ts test/projectMemory.test.ts test/phase2Probe.test.ts test/archiveUndo.test.ts test/fastcopy.test.ts test/security.test.ts test/m1.test.ts test/m2.test.ts test/m3.test.ts test/adapters.test.ts test/ledgerPhase1.test.ts test/p0Manifest.test.ts",
     "test:scale": "npm run build && node --experimental-strip-types --test test/p0Scale.test.ts"
   }
 }

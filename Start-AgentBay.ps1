@@ -237,8 +237,15 @@ try {
     }
 
     Write-AgentBayInfo "Starting AgentBay..."
+    $cliArgs = @('packages/web/dist/cli.js', '--open')
+    $codexSkill = Join-Path $scriptDir '.agents\skills\agentbay-project-memory'
+    $wbSkill = Join-Path $scriptDir '.workbuddy\skills\agentbay-project-memory'
+    if ((Test-Path -LiteralPath $codexSkill -PathType Container) -or (Test-Path -LiteralPath $wbSkill -PathType Container)) {
+        $cliArgs += @('--project-memory', $scriptDir)
+        Write-AgentBayInfo ("Project shared memory enabled: " + $scriptDir)
+    }
     try {
-        & $nodeExe 'packages/web/dist/cli.js' '--open'
+        & $nodeExe @cliArgs
         $runExit = $LASTEXITCODE
     } catch {
         Stop-AgentBay ("Could not start Node.js (" + $nodeExe + "): " + $_.Exception.Message)

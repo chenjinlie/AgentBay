@@ -50,6 +50,10 @@ function verifyArchivedFile(entry: ArchiveManifestEntry, buffer: Buffer) {
   } finally { closeSync(fd); }
 }
 
+interface RenameJournalItem {
+  id: string; sessionId: string; toolId: ToolId; before: string; after: string; native: boolean;
+}
+
 export class AgentBayLedger {
   private readonly db: DatabaseSync;
 
@@ -57,6 +61,8 @@ export class AgentBayLedger {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS rename_batches (
+        id TEXT PRIMARY KEY, created TEXT NOT NULL, items TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS transcript_receipts (
         project TEXT, root TEXT, session TEXT, relative TEXT, sha TEXT,
         PRIMARY KEY(project,root,session));
@@ -130,6 +136,20 @@ export class AgentBayLedger {
         is_local_alias = excluded.is_local_alias, updated_at = excluded.updated_at
     `).run(record.toolId, record.sessionId, record.canonicalTitle, record.nativeTitle,
       Number(record.isLocalAlias), record.updatedAt);
+  }
+
+  prepareRenameBatch(id: string, items: RenameJournalItem[]) {
+    this.db.prepare('INSERT INTO rename_batches VALUES (?, ?, ?)').run(id, new Date().toISOString(), JSON.stringify(items));
+  }
+
+  renameHistory() {
+    const completed = this.db.prepare("SELECT 1 FROM operation_ledger WHERE id=? AND op_type='rename' AND status='completed'");
+    return this.db.prepare('SELECT * FROM rename_batches ORDER BY rowid DESC LIMIT 30').all().map(row => ({
+      batchId: String(row.id), created: String(row.created),
+      items: (JSON.parse(String(row.items)) as RenameJournalItem[]).map(item => ({
+        ...item, confirmed: !!completed.get(item.id),
+      })),
+    }));
   }
 
   applySessionRenames(records: Array<{ alias: SessionAliasRecord; entry: LedgerEntry }>): void {
@@ -358,13 +378,14 @@ export class AgentBayLedger {
   }
 
   hasOtherArchiveSource(entry: ArchiveManifestEntry) {
-    return !!this.db.prepare('SELECT 1 FROM archive_manifests WHERE archived_path=? AND original_path<>? LIMIT 1')
-      .get(entry.archivedPath, entry.originalPath);
+    return !!this.db.prepare(`SELECT 1 FROM archive_manifests WHERE archived_path=? COLLATE NOCASE AND
+      (original_path<>? OR project_id<>? OR tool_id<>? OR session_id IS NOT ? OR sha256<>?) LIMIT 1`)
+      .get(entry.archivedPath, entry.originalPath, entry.projectId, entry.toolId, entry.sessionId ?? null, entry.sha256);
   }
 
   removeArchiveEntry(entry: ArchiveManifestEntry) {
-    this.db.prepare('DELETE FROM archive_manifests WHERE project_id=? AND original_path=? AND archived_path=? AND sha256=?')
-      .run(entry.projectId, entry.originalPath, entry.archivedPath, entry.sha256);
+    this.db.prepare('DELETE FROM archive_manifests WHERE project_id=? AND original_path=? AND archived_path=? AND sha256=? AND tool_id=? AND session_id IS ?')
+      .run(entry.projectId, entry.originalPath, entry.archivedPath, entry.sha256, entry.toolId, entry.sessionId ?? null);
   }
 
   recordArchiveManifest(entry: ArchiveManifestEntry): void {
@@ -380,10 +401,11 @@ export class AgentBayLedger {
       WHERE NOT EXISTS (
         SELECT 1 FROM archive_manifests
         WHERE project_id = ? AND original_path = ? AND archived_path = ? AND sha256 = ?
+          AND tool_id = ? AND session_id IS ?
       )
     `).run(entry.projectId, entry.toolId, entry.sessionId ?? null, entry.originalPath,
       entry.archivedPath, entry.sha256, entry.archivedAt,
-      entry.projectId, entry.originalPath, entry.archivedPath, entry.sha256);
+      entry.projectId, entry.originalPath, entry.archivedPath, entry.sha256, entry.toolId, entry.sessionId ?? null);
     return Number(result.changes);
   }
 
@@ -416,6 +438,15 @@ export class AgentBayLedger {
       ORDER BY archived_at DESC, id DESC LIMIT 1
     `).get(projectId, originalPath);
     return row && { sha256: String(row.sha256), archivedPath: String(row.archived_path) };
+  }
+
+  archiveCandidates(projectId: string, originalPath: string): ArchiveManifestEntry[] {
+    requireProject(projectId);
+    return this.db.prepare(`
+      SELECT * FROM archive_manifests
+      WHERE project_id = ? AND original_path = ?
+      ORDER BY id
+    `).all(projectId, originalPath).map(archiveFromRow);
   }
 
   listProjectArchives(projectId: string): ArchiveManifestEntry[] {

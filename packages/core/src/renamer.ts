@@ -36,9 +36,10 @@ export interface RenameBridges {
   toolRoots?: Partial<Record<ToolId, string>>;
 }
 
-function monthDay(updatedAt: string) {
-  const parsed = new Date(updatedAt);
-  if (!Number.isFinite(parsed.getTime())) return '日期待确认';
+function monthDay(value?: string) {
+  if (!value) return '';
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return '';
   const date = parsed;
   return [date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('');
 }
@@ -150,12 +151,11 @@ async function renameWorkBuddyBatch(root: string, items: RenameItem[]) {
   const db = await openIndex(root, 'workbuddy.db');
   if (!db) return items.map(() => new Error('WorkBuddy database missing'));
   try {
-    const statement = db.prepare('UPDATE sessions SET title = ?, custom_title = ?, updated_at = ? WHERE id = ?');
-    const updatedAt = Date.now();
+    const statement = db.prepare('UPDATE sessions SET title = ?, custom_title = ? WHERE id = ?');
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const item of items) {
-        const result = statement.run(item.title, item.title, updatedAt, item.sessionId);
+        const result = statement.run(item.title, item.title, item.sessionId);
         if (result.changes > 1) throw Error('Ambiguous WorkBuddy session');
         const row = db.prepare('SELECT title, custom_title FROM sessions WHERE id = ?').get(item.sessionId);
         if (result.changes && (row?.title !== item.title || row.custom_title !== item.title)) throw Error('WorkBuddy update pending');
@@ -175,10 +175,43 @@ async function renameWorkBuddyBatch(root: string, items: RenameItem[]) {
 async function renameCodexBatch(root: string, items: RenameItem[]) {
   const file = path.join(root, 'session_index.jsonl');
   const stat = await checkFile(root, file);
-  const updatedAt = new Date().toISOString();
+  const preservedUpdatedAt = new Map<string, string>();
+  if (stat) {
+    try {
+      for (const line of (await readFile(file, 'utf8')).split('\n')) {
+        try {
+          const row = JSON.parse(line);
+          if (typeof row?.id === 'string' && typeof row?.updated_at === 'string' &&
+              Number.isFinite(Date.parse(row.updated_at))) {
+            preservedUpdatedAt.set(row.id, row.updated_at);
+          }
+        } catch { /* Ignore malformed or partial index rows. */ }
+      }
+    } catch { /* The index is optional until the first append. */ }
+  }
   const state = await openCodexState(root);
   const db = state?.db;
   try {
+    if (db) {
+      try {
+        const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(c => String(c.name)));
+        const field = columns.has('updated_at_ms') ? 'updated_at_ms' : columns.has('updated_at') ? 'updated_at' : undefined;
+        if (field) {
+          for (const row of db.prepare('SELECT id, ' + field + ' AS ts FROM threads').iterate()) {
+            const id = String(row.id);
+            if (preservedUpdatedAt.has(id)) continue;
+            const raw = row.ts;
+            let date: string | undefined;
+            if (typeof raw === 'string' && Number.isFinite(Date.parse(raw))) date = new Date(raw).toISOString();
+            else if (typeof raw === 'number' && Number.isFinite(raw)) {
+              const millis = raw < 1e11 ? raw * 1000 : raw;
+              if (millis > 0 && millis < 253402300800000) date = new Date(millis).toISOString();
+            }
+            if (date) preservedUpdatedAt.set(id, date);
+          }
+        }
+      } catch { /* Older Codex states may omit updated_at columns. */ }
+    }
     db?.exec('BEGIN IMMEDIATE');
     // Current Codex displays name. Some threads keep the first user prompt in title.
     const update = db?.prepare(state?.hasName
@@ -199,8 +232,14 @@ async function renameCodexBatch(root: string, items: RenameItem[]) {
         const last = Buffer.alloc(1);
         if (start) await handle.read(last, 0, 1, start - 1);
         const separator = start && last[0] !== 10 ? '\n' : '';
-        const buffer = Buffer.from(separator + accepted.map(item =>
-          JSON.stringify({ id: item.sessionId, thread_name: item.title, updated_at: updatedAt }) + '\n').join(''));
+        const buffer = Buffer.from(separator + accepted.map(item => {
+          const record: { id: string; thread_name: string; updated_at?: string } = {
+            id: item.sessionId, thread_name: item.title,
+          };
+          const kept = preservedUpdatedAt.get(item.sessionId);
+          if (kept) record.updated_at = kept;
+          return JSON.stringify(record) + '\n';
+        }).join(''));
         const { bytesWritten } = await handle.write(buffer);
         try {
           if (bytesWritten !== buffer.length) throw new Error('Incomplete Codex index write');
@@ -369,6 +408,7 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
       const update = db?.prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?');
       for (const entry of staged) {
         if (db) db.exec('SAVEPOINT rename_item');
+        let replacedEntry = false;
         try {
           const changed = update?.run(entry.title, entry.id);
           if (changed?.changes && (changed.changes !== 1 ||
@@ -378,8 +418,11 @@ async function renameAntigravityBatch(root: string, items: RenameItem[]) {
           if (entry.original ? !before || !(await readFile(entry.file)).equals(entry.original) : before) throw Error('Annotation changed');
           await rename(entry.temp, entry.file);
           replaced.push(entry);
+          replacedEntry = true;
           if (await readFile(entry.file, 'utf8') !== entry.after) throw Error('Antigravity update pending');
         } catch (error) {
+          // Once the annotation is replaced, restoring it requires the outer transaction rollback.
+          if (replacedEntry) throw error;
           if (db) db.exec('ROLLBACK TO rename_item; RELEASE rename_item');
           results[entry.index] = error instanceof Error ? error : new Error(String(error));
           await unlink(entry.temp).catch(() => undefined);
@@ -441,10 +484,38 @@ function nativeWriters(bridges: RenameBridges): Partial<Record<ToolId, RenameWri
   };
 }
 
+export const ANTIGRAVITY_BLOCKED_REASON = '请打开反重力等待连接后重试';
+
+/** Read-only preview check for modern Antigravity indexes that require the live service. */
+export async function antigravityPreviewBlockedReason(options: RenameOptions = {}) {
+  if (options.antigravityRenameFn || antigravityBridge()) return;
+  const root = options.toolRoots?.antigravity;
+  if (!root) return;
+  let db: DatabaseSync | undefined;
+  try {
+    db = await openIndex(root, 'conversation_summaries.db', true);
+    if (!db) return;
+    const modern = db.prepare('PRAGMA table_info(conversation_summaries)').all()
+      .some(row => row.name === 'raw_summary');
+    if (!modern) return;
+  } catch {
+    return;
+  } finally {
+    db?.close();
+  }
+  try {
+    if (await runningAntigravity(root)) return;
+  } catch {
+    // An unreadable live-service check cannot prove the native writer is available.
+  }
+  return ANTIGRAVITY_BLOCKED_REASON;
+}
+
 export function previewTemplateRenames(sessions: SessionRecord[], options: RenameOptions = {}) {
   const template = options.template?.trim() || '{MMDD}|{type}|{topic}';
   const native = nativeWriters(options);
-  return sessions.map(({ toolId, sessionId, nativeTitle, canonicalTitle, titleConfirmed, suggestedTopic, updatedAt, createdAt }) => {
+  return sessions.map(({ toolId, sessionId, nativeTitle, canonicalTitle, titleConfirmed, suggestedTopic,
+    createdAt, firstMessageAt, lastMessageAt }) => {
     const override = options.overrides?.[toolId + ':' + sessionId] ?? options.overrides?.[sessionId];
     const cleaned = [canonicalTitle, nativeTitle, suggestedTopic]
       .map(value => value?.trim() === sessionId ? '' : value?.replace(UUID_RE, '').trim())
@@ -455,8 +526,20 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
     const alreadyFormatted = canonical !== sessionId && /^\d{4}[|｜][^|｜]+[|｜].+$/.test(canonical);
     const confirmed = !!titleConfirmed;
     const formatted = /^\d{4}[|｜]([^|｜]+)[|｜](.+)$/.exec(title);
+    let dateAt: string | undefined;
+    let dateSource: NonNullable<SessionRecord['dateSource']> = 'unknown';
+    if (firstMessageAt && Number.isFinite(Date.parse(firstMessageAt))) {
+      dateAt = firstMessageAt;
+      dateSource = 'first-message';
+    } else if (lastMessageAt && Number.isFinite(Date.parse(lastMessageAt))) {
+      dateAt = lastMessageAt;
+      dateSource = 'last-message';
+    } else if (createdAt && Number.isFinite(Date.parse(createdAt))) {
+      dateAt = createdAt;
+      dateSource = 'created-meta';
+    }
     const fields = {
-      MMDD: monthDay(createdAt || updatedAt),
+      MMDD: monthDay(dateAt),
       type: override?.type?.trim() || formatted?.[1] || inferType(title),
       topic: override?.topic?.trim() || formatted?.[2] || cleanTopic(title),
     };
@@ -468,7 +551,8 @@ export function previewTemplateRenames(sessions: SessionRecord[], options: Renam
     return {
       toolId, sessionId, nativeTitle, currentCanonicalTitle: canonicalTitle, proposedTitle,
       hasRealTopic, alreadyFormatted: alreadyFormatted || confirmed, titleConfirmed: confirmed,
-      needsConfirmation: !hasRealTopic || !Number.isFinite(Date.parse(createdAt || updatedAt)),
+      needsConfirmation: !hasRealTopic || dateSource === 'unknown',
+      dateSource, firstMessageAt, lastMessageAt,
       willNativeRename: !!native[toolId],
     };
   });
@@ -497,6 +581,13 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
     list.push({ index, req, writer });
     grouped.set(req.toolId, list);
   });
+
+  const batchId = randomUUID();
+  const journal = requests.map(req => ({
+    id: randomUUID(), toolId: req.toolId, sessionId: req.sessionId,
+    before: req.previousTitle ?? req.nativeTitle, after: req.newTitle, native: !!writers[req.toolId],
+  }));
+  if (journal.length) ledger.prepareRenameBatch(batchId, journal);
 
   for (const { index, req } of local) {
     succeeded.push({
@@ -550,7 +641,7 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
       canonicalTitle: item.newTitle, isLocalAlias: item.isLocalAlias, updatedAt,
     },
     entry: {
-      id: randomUUID(), opType: 'rename' as const, itemId: item.toolId + ':' + item.sessionId,
+      id: journal[item.index].id, opType: 'rename' as const, itemId: item.toolId + ':' + item.sessionId,
       sourcePath: requests[item.index].previousTitle ?? item.nativeTitle, targetPath: item.newTitle, status: 'completed' as const, createdAt: updatedAt,
     },
   }));
@@ -565,7 +656,7 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
         ledger.applySessionRenames([record]);
         ledgered.add(record.item.index);
       } catch (error) {
-        errors.set(record.item.index, error instanceof Error ? error.message : String(error));
+        errors.set(record.item.index, record.item.isLocalAlias ? 'Rename failed' : 'Ledger update pending');
       }
     }
   }
@@ -592,5 +683,5 @@ export async function applyRenames(requests: RenameRequest[], ledger: AgentBayLe
     else nativeRenamed++;
     results.push({ ...base, isLocalAlias: item.isLocalAlias });
   });
-  return { nativeRenamed, localAliased, failed, unverified, results };
+  return { batchId, nativeRenamed, localAliased, failed, unverified, results };
 }

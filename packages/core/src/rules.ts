@@ -76,6 +76,10 @@ function matches(parts: string[], pattern: string, protectDescendants: boolean):
   return protectDescendants ? offsets.length > 0 : offsets.includes(parts.length);
 }
 
+export function sensitiveCacheName(name: string) {
+  return /^(?:\.env(?:\..*)?|(?:credentials|auth|secrets?)\.json|.*\.(?:lock|lck|db|sqlite\d*|pem|key|docx?|xlsx?|pptx?|pdf|md|zip|7z|py|ps1))$/i.test(name);
+}
+
 export function classifyRelativePath(relPath: string, rules: ToolRuleEntry[]): ToolRuleEntry {
   const parts = segments(relPath);
   let best: ToolRuleEntry | undefined;
@@ -84,6 +88,9 @@ export function classifyRelativePath(relPath: string, rules: ToolRuleEntry[]): T
     if (!matches(parts, rule.pattern, rule.riskTier === 'protected')) continue;
     if (rule.riskTier === 'protected') return rule;
     best = rule;
+  }
+  if (best?.riskTier === 'safe' && sensitiveCacheName(parts.at(-1) ?? '')) {
+    return { ...best, riskTier: 'protected', description: '可能是工作成果、锁或敏感数据，禁止清理' };
   }
   return best ?? { pattern: '', riskTier: 'confirm', category: 'unknown', description: '未匹配规则，需确认' };
 }

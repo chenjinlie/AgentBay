@@ -41,7 +41,10 @@ export async function ensureMoveManifests(from: string, to: string, entries: Arc
             if (![oldFile,portablePath(oldFile)].includes(e.archivedPath)) throw Error('归档清单路径不匹配');
             legacy = before.key;
           }
-          if (!keys.delete(key({...e,archivedPath:name}))) throw Error('归档清单与记录不一致');
+          // Legacy manifests may store originalPath as an absolute path while new
+          // manifests store portablePath(); compare both in the portable form.
+          const originalPath = path.isAbsolute(e.originalPath) ? portablePath(e.originalPath) : e.originalPath;
+          if (!keys.delete(key({...e,originalPath,archivedPath:name}))) throw Error('归档清单与记录不一致');
         }
         if (keys.size) throw Error('归档清单不完整');
         if (!legacy) { readArchiveManifest(dir); continue; }

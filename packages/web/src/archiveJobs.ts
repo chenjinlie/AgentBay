@@ -2,7 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import {
-  archiveItems, systemTrash, readArchiveManifest, digest, expireStaged, rejectSymlinkOrJunction, removeManifestEntry, stageOriginal, stagePath, undoFile, writeStub,
+  archiveItems, systemTrash, readArchiveManifest, digest, expireStaged, rejectSymlinkOrJunction, removeManifestEntry, stageOriginal, stagePath, undoFile, writeStub, contains,
   type AgentBayLedger, type ArchiveManifestEntry, type ScanItem, type ScanRegistry,
 } from '@agentbay/core';
 
@@ -56,6 +56,43 @@ const active = (job: Job) => ['queued','running','undoing'].includes(job.status)
 const reversible = (file: FileState) => !!file.entry && !['undone','expired','retired','retiring','unconfirmed'].includes(file.status);
 const canUndo = (job: Job) => !active(job) && job.status !== 'paused' && job.files.some(reversible);
 const undoPaths = (f: FileState) => ({ source: f.item.path, target: f.entry!.archivedPath, sha256: f.entry!.sha256, stage: f.stage });
+type ArchiveHistory = { repeated: number; unique: number; unknown: number };
+type ArchiveGroups = Map<string, ArchiveManifestEntry[]>;
+const historicalStatuses = new Set<FileState['status']>(['copied','staged','expired','retiring','retired','unconfirmed']);
+
+function archiveHistory(job: Job, groups: ArchiveGroups | undefined): ArchiveHistory {
+  const history: ArchiveHistory = { repeated: 0, unique: 0, unknown: 0 };
+  for (const f of job.files) {
+    if (!historicalStatuses.has(f.status)) continue;
+    if (!f.entry) { history.unknown++; continue; }
+    const current = f.entry;
+    const at = Date.parse(current.archivedAt ?? '');
+    if (!groups || !job.targetDir || !current.originalPath || !current.toolId || !current.sha256 ||
+        !current.archivedPath || !Number.isFinite(at)) {
+      history.unknown++;
+      continue;
+    }
+    const sha = current.sha256.toLowerCase();
+    const entries = groups.get(sha) ?? [];
+    let repeated = false;
+    let ambiguous = false;
+    for (const old of entries) {
+      if (typeof old.sha256 !== 'string' || old.sha256.toLowerCase() !== sha) continue;
+      if (typeof old.archivedPath !== 'string' || old.archivedPath === current.archivedPath) continue;
+      if (!contains(job.targetDir, old.archivedPath)) continue;
+      const oldAt = Date.parse(old.archivedAt ?? '');
+      const sameSource = old.originalPath === current.originalPath && old.toolId === current.toolId;
+      if (!Number.isFinite(oldAt) || oldAt === at) { ambiguous = true; continue; }
+      if (oldAt > at) continue;
+      if (sameSource) { repeated = true; break; }
+      ambiguous = true;
+    }
+    if (repeated) history.repeated++;
+    else if (ambiguous) history.unknown++;
+    else history.unique++;
+  }
+  return history;
+}
 
 export function jobView(job: Job) {
   const { id, projectName, status, createdAt, updatedAt, error } = job;
@@ -100,7 +137,29 @@ export class ArchiveQueue {
   }
 
   get writing() { return !!this.worker || this.jobs.some(active); }
-  list() { return this.jobs.slice().reverse().map(jobView); }
+  list() {
+    const archives = new Map<string, ArchiveGroups | null>();
+    const groupsFor = (projectId: string) => {
+      if (!archives.has(projectId)) {
+        try {
+          const groups: ArchiveGroups = new Map();
+          for (const entry of this.ledger.listProjectArchives(projectId)) {
+            if (typeof entry.sha256 !== 'string') continue;
+            const sha = entry.sha256.toLowerCase();
+            const group = groups.get(sha);
+            if (group) group.push(entry);
+            else groups.set(sha, [entry]);
+          }
+          archives.set(projectId, groups);
+        } catch { archives.set(projectId, null); }
+      }
+      return archives.get(projectId) ?? undefined;
+    };
+    return this.jobs.slice().reverse().map(job => ({
+      ...jobView(job),
+      history: archiveHistory(job, groupsFor(job.projectId)),
+    }));
+  }
   private save(job: Job, changes: FileState[] = []) {
     job.updatedAt = new Date().toISOString();
     const { files, ...meta } = job;
@@ -284,8 +343,11 @@ export class ArchiveQueue {
             await rejectSymlinkOrJunction(name);
             if (await digest(name) !== f.entry.sha256) throw new Error();
           }
-          if (job.writeRedirectStub) await writeStub(f.entry);
-        } catch { fail(f, '副本或原件已变化，或搬家纸条无法写入'); }
+        } catch { fail(f, '副本或原件已变化，请重新扫描'); continue; }
+        if (job.writeRedirectStub) {
+          try { await writeStub(f.entry); }
+          catch { fail(f, '已复制，搬家纸条写入失败，原件保留'); }
+        }
       } else {
         if (!item.isDirectoryGroup) {
           try {
@@ -305,7 +367,8 @@ export class ArchiveQueue {
         itemIds: [...byId.keys()], projectId: job.projectId, targetDir: dest,
         onConflict: job.onConflict, writeRedirectStub: job.writeRedirectStub, trashSourceAfterVerify: false,
       }, registry, this.ledger, {
-        requireScannedVersion: true, allowedRoots: job.allowedRoots, projectRoot: job.projectRoot, allowedArchiveRoots: [job.targetDir],
+        requireScannedVersion: true, allowedRoots: job.allowedRoots, projectRoot: job.projectRoot,
+        allowedArchiveRoots: [job.targetDir], archiveRoot: job.targetDir,
         acceptsDestination: (item, target, duplicate) => {
           const paths = byId.get(item.itemId)?.confirmed;
           return !paths || paths.some(p => p.path === target && p.duplicate === duplicate);
@@ -371,9 +434,17 @@ export class ArchiveQueue {
       if (this.stopping) return;
       try {
         const entry = f.entry!;
-        const shared = this.ledger.hasOtherArchiveSource(entry);
+        const dir = job.classify ? path.dirname(entry.archivedPath) : job.targetDir;
+        // A second attribution can already be durable on disk after interruption
+        // between manifest publication and updating the local index.
+        const manifest = readArchiveManifest(dir);
+        if (!manifest || manifest.projectId !== entry.projectId) throw Error('归档清单缺失或归属已变化');
+        const shared = this.ledger.hasOtherArchiveSource(entry) || manifest.entries.some(other =>
+          path.relative(other.archivedPath, entry.archivedPath) === '' &&
+          (other.toolId !== entry.toolId || other.sessionId !== entry.sessionId ||
+           other.originalPath !== entry.originalPath || other.sha256 !== entry.sha256 || other.archivedAt !== entry.archivedAt));
         await undoFile(undoPaths(f), shared);
-        removeManifestEntry(job.classify ? path.dirname(entry.archivedPath) : job.targetDir, entry);
+        removeManifestEntry(dir, entry);
         this.ledger.removeArchiveEntry(entry);
         f.status = 'undone';
         f.error = shared ? '共用副本已保留' : undefined;

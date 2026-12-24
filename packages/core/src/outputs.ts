@@ -24,6 +24,7 @@ export function classifyProjectOutput(item: ScanItem): ProjectOutputClassificati
       !['artifacts', 'project_docs'].includes(item.category)) {
     return { kind: 'excluded', reason: '工具内部记录、敏感文件或非项目资料' };
   }
+  if (item.readOnlyEvidence) return { kind: 'review', reason: '仅有读取记录，未确认是对话产出' };
   if (inputPath.test(rel) || draftPath.test(rel)) {
     return { kind: 'review', reason: '可能是附件、输入素材或工程草稿' };
   }

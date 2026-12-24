@@ -21,8 +21,8 @@ function relocateProject(project) {
   const statusKey = value => Object.prototype.hasOwnProperty.call(statusInfo, value) ? value : 'unknown';
 
   const modeSelect = select([
-    ['copy', '已配置归档库换盘 · 复制到新空目录（保留旧库）'],
-    ['locate', '手动移走后重定位 · 核对旧根与新根映射'],
+    ['copy', '换盘复制 · 复制到新空目录，保留旧库'],
+    ['locate', '重新定位 · 核对已搬走文件，更新映射'],
   ], currentRoot ? 'copy' : 'locate', '重定位方式');
   const modeHint = el('small', '');
   const from = field('旧根目录（项目当前登记的归档位置）', currentRoot);
@@ -40,8 +40,8 @@ function relocateProject(project) {
 
   function updateModeHint() {
     modeHint.textContent = modeSelect.value === 'copy'
-      ? '将登记的项目文件和核验通过的对话记录复制到新空目录，重建归档清单。旧库保留。自行放入的其他文件不会复制。'
-      : '核对手动搬走的文件和对话记录，更新归档位置，必要时补建清单或更新清单中的旧路径。不会移动或删除原件。';
+      ? '只复制项目已登记的归档文件和可核验的问答封档到新空目录，并重建归档清单。不改助手活动目录，自行放入的其他文件不迁移，旧库保留。'
+      : '只核对已搬走的归档文件、问答封档和清单并更新映射。不改助手活动目录，不移动或删除任何文件。';
   }
 
   function invalidate(message = '') {
@@ -179,7 +179,7 @@ function relocateProject(project) {
   updateModeHint();
 
   popup('重定位项目归档 · ' + (project.name || project.projectId),
-    el('small', '', '仅处理当前项目已归档文件的路径映射。不接管原工具、不删除旧文件，也不保证原路径可读写。'),
+    el('small', '', '仅处理当前项目已登记的归档库，不接管原工具，不改助手活动目录，不迁移活动数据，也不保证原路径可读写。'),
     undoBox,
     modeSelect,
     modeHint,
@@ -188,6 +188,7 @@ function relocateProject(project) {
     box('line', button('核对文件', preview, 'primary'), applyBtn),
     staleHint,
     resultBox,
+    el('small', '', '先只读核对，确认后才应用；旧文件不会删除。'),
     el('small', 'orange', '失败时可能已经复制出部分副本：请重新核对明细和两个目录中的文件，不要直接删除旧文件。'));
 
   request(url, undefined, 'GET').then(result => {
@@ -197,4 +198,34 @@ function relocateProject(project) {
     if (!undoBox.isConnected || !modal.open) return;
     undoBox.replaceChildren(el('small', 'orange', '读取撤销状态失败：' + error.message));
   });
+}
+
+function renderMigrationPage() {
+  const all=[...projects.values()].filter(p=>p.projectId!=='unclaimed');
+  const ready=all.filter(p=>p.archiveTargetDir);
+  const pending=all.filter(p=>!p.archiveTargetDir);
+  $('title').textContent=modes.migrate;
+  $('title').title=modes.migrate;
+  $('summary').textContent='仅处理已登记归档库换盘或重新定位 · '+ready.length+' 个项目可迁移';
+  $('canvas').scrollTop=0;
+  const content=box('migration-page',box('card migration-note',
+    el('strong','','仅支持真实归档库换盘或重新定位'),
+    el('small','','处理范围仅限 AgentBay 已登记的归档文件、可核验的问答封档和归档清单；不改助手活动目录，不迁移工具数据，也不移动或删除旧文件。'),
+    el('small','','换盘复制保留旧库；手动搬走后重新定位只更新映射。自行放入的其他文件不自动迁移，不保证原路径可读写。')));
+  if(!ready.length&&!pending.length) content.append(empty('暂无可迁移的项目'));
+  if(ready.length) {
+    content.append(el('h3','','可迁移的归档库'));
+    for(const p of ready) content.append(box('line card migration-row '+projectTone(p.projectId,p.name),
+      box('grow',projectBadge(p.projectId,p.name),el('small','',p.archiveTargetDir),
+        el('small','',(p.sessionCount||0)+' 条对话')),
+      button('核对迁移',()=>relocateProject(p),'primary')));
+  }
+  if(pending.length) {
+    content.append(el('h3','','尚未设置归档位置'));
+    for(const p of pending) content.append(box('line card migration-row '+projectTone(p.projectId,p.name),
+      box('grow',projectBadge(p.projectId,p.name),el('small','','请先在项目中设置归档文件夹。')),
+      button('去项目设置',()=>navigate('projects',p.projectId))));
+  }
+  content.append(el('small','','「核对迁移」只读打开核对窗口，确认后才复制或更新映射；失败可能留下部分副本，旧文件不要直接删除。'));
+  $('content').replaceChildren(content);
 }

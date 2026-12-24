@@ -1,5 +1,26 @@
 import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
+import { lstatSync } from 'node:fs';
+
+// A scan, preview or persisted job can predate the marker. Never cache an
+// unprotected decision across operations, or stop at a nested workspace root.
+export function managedName(file: string) {
+  return /(?:^|\/)(?:projects\/(?:记忆|memory)|\.codex\/memories|\.memory-runtime|\.agentbay-memory)(?:\/|$)|(?:^|\/)(?:\.agentbay-protect|AGENTS\.md|MEMORY\.md|CLAUDE\.md|GEMINI\.md)$/i.test(file.replaceAll('\\', '/'));
+}
+
+export function archiveProtected(file: string, directory = false) {
+  const target = path.resolve(file);
+  if (managedName(target)) return true;
+  let current = directory ? target : path.dirname(target);
+  while (true) {
+    try {
+      if (lstatSync(path.join(current, '.agentbay-protect'), { throwIfNoEntry: false })) return true;
+    } catch { return true; }
+    const parent = path.dirname(current);
+    if (current === parent) return false;
+    current = parent;
+  }
+}
 
 export function assertPathWithinAllowedRoots(targetPath: string, allowedRoots: string[]): string {
   const target = path.resolve(targetPath);

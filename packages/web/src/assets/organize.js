@@ -67,17 +67,25 @@ async function organize(all,waiting) {
   const previewStatus={new:'新增',update:'更新已有归档',conflict:'同名冲突（另存）',duplicate:'内容相同（复用已校验副本）',skip:'跳过',unavailable:'不可用'};
   const changes=all.filter(s=>!s.locked && needsFormatting(s));
   const previews=changes.length?await request('rename/preview',{sessionIds:changes.map(sessionKey),template:renameTemplate}):[];
+  if(!Array.isArray(previews)) throw Error('改名预览结果无效，请重试');
   const proposals=new Map(previews.map(p=>[sessionKey(p),p]));
+  const renameBlockedReason=(row,fallbackToolId)=>{
+    const toolId=row?.toolId || fallbackToolId;
+    return toolId==='antigravity' && typeof row?.blockedReason==='string' ? row.blockedReason.trim() : '';
+  };
   function add(kind,item,title,date,note,blocked=false,edit='') {
     const ids=item.projectIds || [];
     const p=ids.length===1?projects.get(ids[0]):null;
     const target=p?.archiveTargetDir;
+    const preview=kind==='改名'?proposals.get(sessionKey(item)):null;
+    const blockedReason=kind==='改名'?renameBlockedReason(preview,item.toolId):'';
     if(kind!=='改名') {
       if(!p || p.projectId==='unclaimed') blocked='请先核对项目归属';
       else if(!target) blocked='请先在项目中设置独立归档目录';
+    } else if(blockedReason) {
+      blocked=true;
     }
-    tasks.push({kind,item,title,date,note,blocked,edit,p,target,checked:false,
-      preview:kind==='改名'?proposals.get(sessionKey(item)):null});
+    tasks.push({kind,item,title,date,note,blocked,blockedReason,edit,p,target,checked:false,preview});
   }
   async function markTranscripts() {
     const groups=new Map();
@@ -146,32 +154,41 @@ async function organize(all,waiting) {
   function tally() {
     const state=AgentBayLogic.planState(tasks,shown,limit);
     const picked=state.picked;
+    const blockedCount=picked.filter(t=>t.blocked||t.blockedReason).length;
     total.textContent=['改名','封档','归档'].map(k=>k+' '+picked.filter(t=>t.kind===k).length).join(' · ')+
       '（筛选外 '+state.hidden+'，未展开 '+state.notExpanded+'）';
     total.textContent+=' · 文件预计写入 '+bytes(size(picked.filter(t=>t.kind==='归档').map(t=>t.item)))+'（封档另计）';
-    confirm.textContent='确认执行整理（'+picked.length+' 项）';
-    confirm.disabled=!state.canExecute;
+    confirm.textContent=blockedCount?'不可提交：有 '+blockedCount+' 项不可用':'确认执行整理（'+picked.length+' 项）';
+    confirm.disabled=!state.canExecute||blockedCount>0;
   }
   function draw() {
+    for(const t of tasks) if(t.blockedReason) t.checked=false;
     rows.replaceChildren();
     shown=AgentBayLogic.visibleTasks(tasks,{age:age.value,kind:kind.value,project:project.value,date:date.value,
       selectedOnly:selectedOnly.checked},Date.now());
     const skipped=shown.filter(t=>t.skipDefault).length;
+    const hiddenCount=AgentBayLogic.planState(tasks,shown,limit).hidden;
     summary.textContent='匹配 '+shown.length+' 项 · 需先处理 '+shown.filter(t=>t.blocked).length+' 项'+
-      (skipped?' · 已封档未变化默认跳过 '+skipped+' 项':'')+'。筛选外有勾选时，请点“只看已选”核对。';
+      (skipped?' · 已封档未变化默认跳过 '+skipped+' 项':'')+
+      (hiddenCount?' · 另有 '+hiddenCount+' 项已选在当前筛选外，请点“只看已选”核对。':'');
     for(const t of shown.slice(0,limit)) {
-      const toggle=check(t.kind+' '+t.title,t.checked,v=>{t.checked=v;tally();},!!t.blocked);
+      const toggle=check(t.kind+' '+t.title,t.checked,v=>{t.checked=!!v&&!t.blocked;tally();},!!t.blocked);
       const info=box('grow',t.kind+' · '+t.title,el('small','',[
-        t.p?.name,tools[t.item.toolId],formatTime(t.date),t.blocked||t.note,t.kind!=='改名'&&t.target
+        t.p?.name,tools[t.item.toolId],formatTime(t.date),t.blockedReason?'':t.blocked,
+        t.blockedReason?'':t.note,t.kind!=='改名'&&t.target
       ].filter(Boolean).join(' · ')));
+      if(t.blockedReason)
+        info.append(box('line rename-blocked',span('不可用','badge red'),
+          el('strong','red rename-blocked-reason','不可改名：'+t.blockedReason)));
       if(t.p && !t.target && t.p.projectId!=='unclaimed' && t.kind!=='改名')
         info.append(button('去设置归档位置',()=>{
           if(tasks.some(r=>r.checked)&&!window.confirm('离开将清空当前勾选，是否继续？'))return;
           modal.close();navigate('projects',t.p.projectId);
         },'plain'));
       if(t.kind==='改名') {
-        if(t.preview?.needsConfirmation) info.append(el('small','orange','日期或主题待确认，请手动勾选'));
+        if(!t.blockedReason&&t.preview?.needsConfirmation) info.append(el('small','orange','日期或主题待确认，请手动勾选'));
         const edit=field('修改标题',t.edit);
+        edit.disabled=!!t.blockedReason;
         edit.oninput=()=>{t.edit=edit.value;tally();};info.append(edit);
       }
       rows.append(box('line detail',toggle,info));
@@ -185,16 +202,41 @@ async function organize(all,waiting) {
   const showChosen=()=>{age.value='';project.value='';date.value='0';kind.value='全部';selectedOnly.checked=true;reset();};
   selectedOnly.onchange=()=>selectedOnly.checked?showChosen():reset();
   function selectVisible(mode) {
+    for(const t of tasks) if(t.blocked||t.blockedReason) t.checked=false;
     const scope=mode==='page'?shown.slice(0,limit):shown;
-    for(const t of scope) if(AgentBayLogic.selectable(t)&&!t.skipDefault) t.checked=true;
+    for(const t of scope) if(!t.blockedReason&&AgentBayLogic.selectable(t)&&!t.skipDefault) t.checked=true;
+    draw();
+  }
+  async function recheckRenamePreview() {
+    const names=tasks.filter(t=>t.kind==='改名');
+    if(!names.length) return;
+    const fresh=await request('rename/preview',{sessionIds:names.map(t=>sessionKey(t.item)),template:renameTemplate});
+    if(!Array.isArray(fresh)) throw Error('重新检测结果无效，请重试');
+    const byKey=new Map(fresh.map(p=>[sessionKey(p),p]));
+    for(const [key,row] of byKey) proposals.set(key,row);
+    for(const t of names) {
+      const row=byKey.get(sessionKey(t.item));
+      if(!row) {
+        t.preview=null;t.blocked=true;t.blockedReason='重新检测未返回该对话，请重新扫描核对';
+        t.checked=false;continue;
+      }
+      t.preview=row;
+      t.note=row.willNativeRename?'将写入原工具':'本机别名';
+      const reason=renameBlockedReason(row,t.item.toolId);
+      t.blockedReason=reason;
+      t.blocked=!!reason;
+      if(reason || row.dateSource==='unknown') t.checked=false;
+    }
     draw();
   }
   function drawPlan() {
     popup('集中整理',el('small','','默认不勾选。封档写入明文，改名可能修改原工具，归档只复制。本次不会执行清理或调用模型。'),
+    el('small', '', '自定义记忆库或系统目录请先在根目录创建空文件 .agentbay-protect，再重新扫描。AgentBay 将跳过该目录及全部子目录，归档目标请另选。'),
       box('line settings',project,kind,date,age,el('label','',selectedOnly,'只看已选')),
       box('line',button('选择已展开项',()=>selectVisible('page')),
         button('选择全部匹配项',()=>selectVisible('all')),
-        button('清空全部',()=>{AgentBayLogic.clearSelection(tasks);selectedOnly.checked=false;draw();})),
+        button('清空全部',()=>{AgentBayLogic.clearSelection(tasks);selectedOnly.checked=false;draw();}),
+        button('重新检测改名预览',()=>run(recheckRenamePreview,'正在重新检测改名预览…'),'plain',!tasks.some(t=>t.kind==='改名'))),
       summary,rows,box('line',total,confirm));
     reset();
   }
@@ -239,6 +281,7 @@ async function organize(all,waiting) {
             'badge '+(file.status==='new'?'green':file.status==='unavailable'?'red':
               file.status==='conflict'||file.status==='update'?'orange':'muted'))),
           el('small','','来源：'+t.item.displayPath),
+          file.sameContentName ? el('small','','与「'+file.sameContentName+'」同内容、不同名，保留各自文件名') : null,
           el('small','','旧副本：'+(file.previousPath||'无')),
           el('small','','候选路径：'+(file.path||'未提供'))));
       }
@@ -267,6 +310,7 @@ async function organize(all,waiting) {
   }
   async function execute() {
     const picked=AgentBayLogic.planState(tasks,shown,limit).picked.slice();
+    if(picked.some(t=>t.blocked||t.blockedReason)) throw Error('存在不可用行，请先取消勾选或重新检测');
     if(!AgentBayLogic.authorize(tasks,shown)) throw Error('请重新核对勾选范围');
     const archivePicked=picked.filter(t=>t.kind==='归档');
     let archivePreviews=[];
@@ -318,15 +362,15 @@ async function organize(all,waiting) {
     for(const t of names) renameBySession.set(sessionKey(t.item),t);
     if(names.length) {
       try {
-        const response=await request('rename/apply',{items:names.map(t=>({toolId:t.item.toolId,sessionId:t.item.sessionId,willNativeRename:t.preview.willNativeRename,newTitle:t.edit.trim()}))});
+        const response=await request('rename/apply',{items:names.map(t=>({toolId:t.item.toolId,sessionId:t.item.sessionId,willNativeRename:t.preview.willNativeRename,expectedTitle:t.preview.currentCanonicalTitle,newTitle:t.edit.trim()}))});
         applyRenameResult(response,false);
-        const byKey=new Map((response.results||[]).map(r=>[sessionKey(r),r]));
+        const byKey=new Map((Array.isArray(response?.results)?response.results:[]).map(r=>[sessionKey(r),r]));
         for(const t of names) {
           const row=byKey.get(sessionKey(t.item));
           if(!row) setResult(t,'unknown','未返回改名结果，请重新扫描');
-          else if(row.unverified) setResult(t,'unknown',row.error||'原生改名结果未验证，请重新扫描');
-          else if(row.error) setResult(t,'failed',row.error);
-          else setResult(t,'success',row.isLocalAlias?'仅本机已改名':'原生改名已确认');
+          else if(row.unverified||row.error?.endsWith?.(' update pending')) setResult(t,'unknown',row.error||'原生改名结果未验证，请重新扫描');
+          else if(row.error!==undefined) setResult(t,'failed',row.error||'改名失败，请核对原因');
+          else setResult(t,'success',row.isLocalAlias?'已保存本机别名':'原生改名已确认');
         }
       } catch(e) {
         for(const t of names) setResult(t,errorState(e),e.message||'改名请求未完成');

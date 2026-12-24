@@ -98,11 +98,14 @@ function renderSessions(q,items) {
     documents(docsForFiles);
     return;
   }
-  const batch=button('批量重命名 ('+matched.length+')',()=>openBatchRename(matched),'',!matched.length);
+  const batch=button('批量改名 ('+matched.length+')',()=>openBatchRename(matched),'',!matched.length);
+  batch.title='先生成预览，区分原生改名与本机别名；确认前不会写入。';
   if(!scope) {
-    const actions=conversationActions(matched);
-    actions.append(batch,el('small','','只处理当前匹配的对话'));
-    $('content').append(actions);
+    $('content').append(box('card conversations-home',
+      box('line',button('获取三端对话',()=>run(()=>scan(),'正在获取三端对话…'),'primary'), batch, button('改名记录与撤销',showRenameHistory),
+        span('读取三端最新对话，不改原件。','grow')),
+      box('line',button('压缩或导出 · '+matched.length,()=>sessionCleanup(matched),'',!matched.length)),
+      el('small','','改名前先预览。原工具不支持时，只改本机显示名称。')));
   }
   if(!matched.length){
     $('content').append(empty('没有匹配的对话'));
@@ -111,11 +114,14 @@ function renderSessions(q,items) {
   let offset=0;
   function more(){
     for(const s of matched.slice(offset,offset+80)){
-      const projectsText=projectNames(s).join('、');
-      $('content').append(box('line card row',badge(s.toolId),
-        box('grow',el('strong','clip',titleOf(s)),
+      const toneId=(s.projectIds||[])[0];
+      const tone=toneId?projectTone(toneId,projects.get(toneId)?.name||toneId):'';
+      $('content').append(box('line card row session-row'+(tone?' '+tone:''),badge(s.toolId),
+        box('grow session-main',
+          el('strong','clip session-title',titleOf(s)),
+          box('session-projects',projectBadges(s.projectIds)),
           el('small','',(s.isLocalAlias?'本机别名 · ':'')+'创建 '+formatTime(s.createdAt)+' · 活跃 '+formatTime(s.updatedAt)+
-            ' · '+count(s.docs)+' 个文件'+(projectsText?' · '+projectsText:''))),
+            ' · '+count(s.docs)+' 个文件')),
         button('阅读问答',()=>readSession(s)),sessionActions(s)));
     }
     offset+=80;
@@ -165,7 +171,7 @@ async function copyLibrary() {
     if(!list.childElementCount)list.append(empty('没有匹配的压缩记录'));
   }
   query.oninput=display;display();
-  popup('压缩对话库 · '+copies.length,query,list);
+  popup('压缩副本 · '+copies.length,query,list);
 }
 
 function sessionCleanup(list,project){
@@ -203,7 +209,7 @@ function sessionCleanup(list,project){
         for(const r of results){
           if(r.status==='unchanged') unchanged++;
           if(exporting) archives.set(r.id,r.error||({created:'已封档',updated:'已更新',unchanged:'未变化'}[r.status]));
-          else notes.set(r.id,r.error||'已压缩并校验');
+          else notes.set(r.id,r.error||'压缩副本已保存');
           if(r.error)errors++;
         }
         done+=results.length;
@@ -214,10 +220,10 @@ function sessionCleanup(list,project){
     }catch(e){status.textContent=e.message;}
     finally{running=false;update();}
   }
-  const compress=button('仅压缩留存',()=>processBatches());
-  const exportBtn=button('增量封档 Markdown',()=>processBatches(true),'primary');
+  const compress=button('生成压缩副本',()=>processBatches());
+  const exportBtn=button('增量导出 Markdown',()=>processBatches(true),'primary');
   const hiddenCount=current=>chosen.size-current.filter(s=>chosen.has(key(s))).length;
-  const verify=button('核对独立封档',()=>run(async()=>{
+  const verify=button('核对导出',()=>run(async()=>{
     const ids=[...chosen];
     running=true;cancelled=false;update();
     try {
@@ -250,7 +256,7 @@ function sessionCleanup(list,project){
           read.replaceWith(box('detail',button('收起',draw),body));
         }));
         rows.append(box('line detail',input,box('grow',titleOf(s),el('small','',tools[s.toolId]+' · 创建 '+formatTime(s.createdAt)+' · 最近活跃 '+formatTime(s.updatedAt)+' · 关联文件 '+s.docs.length+(s.locked?' · 使用中':'')),
-          el('small','','独立封档 · '+(archives.get(id)||'未核对')+'　压缩副本 · '+(notes.get(id)||'未核对')),
+          el('small','','导出封档 · '+(archives.get(id)||'未核对')+'　压缩副本 · '+(notes.get(id)||'未核对')),
           box('line',read,project?.archiveTargetDir?button('打开封档',()=>run(()=>request('conversations/open',{
             ids:[id],projectId:project.projectId,expectedTarget:project.archiveTargetDir}))):null))));
       }
@@ -264,16 +270,55 @@ function sessionCleanup(list,project){
   }
   query.oninput=filter.onchange=source.onchange=date.onchange=draw;
   draw();
-  popup('整理对话',el('small','','勾选用于本地压缩或 Markdown 封档。选择当前结果会追加所有未锁定对话，切换筛选保留勾选。'),
+  popup('整理对话',
+    el('small','','压缩副本保存在本机；增量导出 Markdown 写入项目归档目录。两种方式互不替代，均保留原对话。'),
+    el('small','','勾选用于本地压缩或 Markdown 导出。选择当前结果会追加所有未锁定对话，切换筛选保留勾选。'),
     box('line settings',filter,source,query,date,el('label','line',unknown,'仅时间未知'),button('重置筛选',()=>{
       filter.value=source.value='all';date.value=query.value='';unknown.checked=false;draw();
     }),stop),status,rows,
     box('line settings',total,button('选择当前结果',()=>{visible().filter(s=>!s.locked).forEach(s=>chosen.add(key(s)));draw();}),
       button('清空',()=>{chosen.clear();draw();})),
     box('line settings',verify,exportBtn),
-    el('details','',el('summary','','高级 · 仅压缩留存'),box('line settings',compress)),
-    el('small','',project?.archiveTargetDir?'目标：'+project.archiveTargetDir+' / 对话记录。确认后按需创建项目目录。':'请在具体项目中设置独立归档文件夹后使用 Markdown 封档。'),
-    el('small','','原生删除暂未开放。压缩不会加密或释放原始占用。独立封档与压缩副本都无法恢复原生会话环境。'));
+    el('details','',el('summary','','压缩副本 · 仅本机留存'),box('line settings',compress)),
+    el('small','',project?.archiveTargetDir?'目标：'+project.archiveTargetDir+' / 对话记录。确认后按需创建项目目录。':'请在具体项目中设置归档文件夹后使用增量导出 Markdown。'),
+    el('small','','原生删除暂未开放。压缩不会加密或释放原始占用；Markdown 导出为明文。两者都无法恢复原生会话环境。'));
+}
+
+function renderArchivePage() {
+  const main=[...sessions.values()].filter(isMainSession)
+    .sort((a,b)=>(b.updatedAt||'').localeCompare(a.updatedAt||''));
+  const configured=[...projects.values()].filter(p=>p.projectId!=='unclaimed' && p.archiveTargetDir);
+  const counts=new Map();
+  for(const s of main) for(const id of s.projectIds||[]) counts.set(id,(counts.get(id)||0)+1);
+  $('title').textContent=modes.archive;
+  $('title').title=modes.archive;
+  $('summary').textContent=main.length+' 条三端对话 · '+configured.length+' 个项目已设置归档位置';
+  $('canvas').scrollTop=0;
+  const compressCard=box('card archive-card',
+    box('line',el('h3','grow','压缩副本'),span('本机留存','badge')),
+    el('small','','把所选对话的可读问答压缩保存在本机，可回读；不加密、不释放原文件占用，保留原对话。'),
+    box('line',
+      button('选择并压缩',()=>sessionCleanup(main),'primary',!main.length),
+      button('查看压缩记录',()=>run(copyLibrary))));
+  const exportRows=box('details');
+  if(configured.length) {
+    for(const p of configured) {
+      const list=main.filter(s=>(s.projectIds||[]).includes(p.projectId));
+      exportRows.append(box('line detail archive-project-row '+projectTone(p.projectId,p.name),
+        box('grow',projectBadge(p.projectId,p.name),el('small','',p.archiveTargetDir),
+          el('small','',(counts.get(p.projectId)||0)+' 条对话')),
+        button('选择并导出',()=>sessionCleanup(list,p),'',!list.length)));
+    }
+  } else {
+    exportRows.append(el('small','','尚无设置归档位置的项目。请先在「项目管理」中设置项目归档文件夹。'),
+      box('line',button('去项目管理',()=>navigate('projects'))));
+  }
+  const exportCard=box('card archive-card',
+    box('line',el('h3','grow','增量导出 Markdown'),span('项目归档','badge')),
+    el('small','','只写入新增或内容有变化的可读问答到项目归档目录的「对话记录」；未变化自动跳过。明文 Markdown，原对话保留，不恢复原生会话。'),
+    exportRows);
+  $('content').replaceChildren(box('archive-page',compressCard,exportCard,
+    el('small','','两种方式都只包含可读问答，不含附件和执行记录。原生删除暂未开放。')));
 }
 
 function reviewProject(project,count){

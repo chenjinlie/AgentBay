@@ -23,7 +23,7 @@
     },
     {
       "pattern": "tmp/**",
-      "riskTier": "safe",
+      "riskTier": "protected",
       "category": "temp",
       "description": "Temporary scratch directory."
     },
@@ -65,13 +65,13 @@
     },
     {
       "pattern": "knowledge-upload-tmp/**",
-      "riskTier": "safe",
+      "riskTier": "protected",
       "category": "temp",
       "description": "Temporary upload staging directory."
     },
     {
       "pattern": "usage-archive/**",
-      "riskTier": "safe",
+      "riskTier": "protected",
       "category": "logs",
       "description": "Archived telemetry usage summaries."
     },

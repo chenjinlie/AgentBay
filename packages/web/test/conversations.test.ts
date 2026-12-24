@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp,mkdir,realpath,rm,writeFile,utimes } from 'node:fs/promises';
+import { mkdtemp,mkdir,realpath,rm,writeFile,utimes,readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { portablePath } from '@agentbay/core';
 import { createServer } from '../dist/server.js';
 
 test('WorkBuddy retention uses individual activity and newer transcripts, never the database mtime',async t=>{
@@ -208,4 +210,67 @@ test('standalone Markdown export updates, skips unchanged, protects manual chang
   assert.equal(await readFile(out,'utf8'),'manual edit');
   assert.equal((await readdir(dir)).length,1);
   assert.equal(db.prepare('select deleted_at from sessions').get()?.deleted_at,null);
+});
+
+test('conversation archive records stay isolated by toolId for the same sessionId and open after originals are missing', async t=>{
+  const homeDir=await mkdtemp(path.join(await realpath(os.tmpdir()),'agentbay-conversation-archives-'));
+  const rootOverrides={codex:path.join(homeDir,'.codex'),workbuddy:path.join(homeDir,'.workbuddy'),antigravity:path.join(homeDir,'.antigravity')};
+  for(const dir of Object.values(rootOverrides)) await mkdir(dir,{recursive:true});
+  const projectDirA=path.join(homeDir,'project-a'),projectDirB=path.join(homeDir,'project-b');
+  await mkdir(projectDirA); await mkdir(projectDirB);
+  await writeFile(path.join(projectDirA,'a.md'),'a'); await writeFile(path.join(projectDirB,'b.md'),'b');
+  const ledgerDbPath=path.join(homeDir,'ledger.sqlite');
+  const opened:string[]=[];
+  const {app}=createServer({token:'abc',homeDir,ledgerDbPath,rootOverrides,allowedArchiveRoots:[homeDir],
+    openFileFn:async (targetPath:string)=>{opened.push(targetPath);}});
+  t.after(async()=>{await app.close();await rm(homeDir,{recursive:true,force:true});});
+  async function api(route:string,payload?:object,code=200){
+    const r=await app.inject({url:'/api/'+route,headers:{host:'127.0.0.1:4318','x-agentbay-token':'abc'},method:payload?'POST':'GET',payload});
+    assert.equal(r.statusCode,code,r.body);return r.json();
+  }
+  await api('scan-dirs',{dirPath:projectDirA});
+  const projectA=(await api('scan',{})).projects[0].projectId;
+  await api('scan-dirs',{dirPath:projectDirB});
+  const projectB=(await api('scan',{})).projects.find((p:any)=>p.projectId!==projectA).projectId;
+  const sharedSession='33333333-3333-4333-8333-333333333333';
+  const archiveDir=path.join(homeDir,'archive-copies');
+  await mkdir(archiveDir);
+  const codexOriginal=path.join(rootOverrides.codex,'sessions',sharedSession+'.jsonl');
+  const workbuddyOriginal=path.join(rootOverrides.workbuddy,'sessions',sharedSession+'.jsonl');
+  const codexCopy=path.join(archiveDir,'codex-'+sharedSession+'.jsonl');
+  const workbuddyCopy=path.join(archiveDir,'workbuddy-'+sharedSession+'.jsonl');
+  const codexContent=Buffer.from('codex archived conversation');
+  const workbuddyContent=Buffer.from('workbuddy archived conversation');
+  await writeFile(codexCopy,codexContent); await writeFile(workbuddyCopy,workbuddyContent);
+  const codexSha=createHash('sha256').update(codexContent).digest('hex');
+  const workbuddySha=createHash('sha256').update(workbuddyContent).digest('hex');
+  const ledger=new DatabaseSync(ledgerDbPath);
+  const insert=ledger.prepare('INSERT INTO archive_manifests(project_id,tool_id,session_id,original_path,archived_path,sha256,archived_at) VALUES (?,?,?,?,?,?,?)');
+  try {
+    insert.run(projectA,'codex',sharedSession,codexOriginal,codexCopy,codexSha,new Date().toISOString());
+    insert.run(projectB,'workbuddy',sharedSession,workbuddyOriginal,workbuddyCopy,workbuddySha,new Date().toISOString());
+  } finally { ledger.close(); }
+  await api('scan',{});
+
+  const codexRecords=(await api('archives?toolId=codex&sessionId='+sharedSession)).archives;
+  assert.equal(codexRecords.length,1);
+  assert.equal(codexRecords[0].toolId,'codex');
+  assert.equal(codexRecords[0].projectId,projectA);
+  assert.equal(codexRecords[0].archivedPath,portablePath(codexCopy));
+  const workbuddyRecords=(await api('archives?toolId=workbuddy&sessionId='+sharedSession)).archives;
+  assert.equal(workbuddyRecords.length,1);
+  assert.equal(workbuddyRecords[0].toolId,'workbuddy');
+  assert.equal(workbuddyRecords[0].projectId,projectB);
+  assert.equal(workbuddyRecords[0].archivedPath,portablePath(workbuddyCopy));
+  assert.deepEqual((await api('archives?toolId=codex&sessionId=another-session')).archives,[]);
+  await api('archives?toolId=codex',undefined,400);
+  await api('archives?sessionId='+sharedSession,undefined,400);
+
+  await assert.rejects(readFile(codexOriginal),{code:'ENOENT'});
+  await assert.rejects(readFile(workbuddyOriginal),{code:'ENOENT'});
+  await api('archives/open',{projectId:codexRecords[0].projectId,
+    archivedPath:codexRecords[0].archivedPath,sha256:codexRecords[0].sha256});
+  await api('archives/open',{projectId:workbuddyRecords[0].projectId,
+    archivedPath:workbuddyRecords[0].archivedPath,sha256:workbuddyRecords[0].sha256});
+  assert.deepEqual(opened,[codexCopy,workbuddyCopy]);
 });

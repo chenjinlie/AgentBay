@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -301,4 +301,47 @@ test('P0 clients matrix: malformed transcripts degrade safely without hiding ses
     assert.equal(session.canonicalTitle, sample.oldTitle);
     await server.api('conversations/read', { ids: [keyOf(sample)] }, 409);
   }
+});
+
+test('modern Antigravity raw_summary preview reports blockedReason read-only and leaves other tools unchanged', async t => {
+  const { homeDir, rulesDir, rootOverrides } = await isolatedHome(t, 'ag-preview-blocked');
+  const cases = samples(ids, 'blocked');
+  await seedIndexes(rootOverrides, cases);
+  for (const sample of cases) await writeTranscript(rootOverrides[sample.toolId], sample);
+  const dbPath = path.join(rootOverrides.antigravity, 'conversation_summaries.db');
+  const db = new DatabaseSync(dbPath);
+  try { db.exec('ALTER TABLE conversation_summaries ADD COLUMN raw_summary TEXT'); }
+  finally { db.close(); }
+  const before = await readFile(dbPath);
+  const server = startServer(serverOptions(homeDir, rulesDir, rootOverrides));
+  t.after(async () => { await server.close(); await rm(homeDir, { recursive: true, force: true }); });
+
+  await server.api('scan', {});
+  const preview = await server.api('rename/preview', {
+    sessionIds: cases.map(keyOf),
+    overrides: Object.fromEntries(cases.map(sample => [keyOf(sample), { customTitle: sample.newTitle }])),
+  });
+  assert.equal(Array.isArray(preview), true);
+  assert.equal(preview.length, 3);
+  const blockedReason = '请打开反重力等待连接后重试';
+  for (const sample of cases) {
+    const entry = preview.find((row: any) => row.toolId === sample.toolId && row.sessionId === sample.sessionId);
+    assert.ok(entry, sample.toolId);
+    assert.equal(entry.proposedTitle, sample.newTitle);
+    assert.equal(entry.willNativeRename, true);
+    if (sample.toolId === 'antigravity') assert.equal(entry.blockedReason, blockedReason);
+    else assert.equal('blockedReason' in entry, false);
+  }
+  assert.deepEqual(await readFile(dbPath), before);
+  assert.deepEqual((await readdir(rootOverrides.antigravity)).filter(name => name.includes('conversation_summaries')),
+    ['conversation_summaries.db']);
+  assert.deepEqual(await readdir(path.join(rootOverrides.antigravity, 'annotations')).catch(() => []), []);
+
+  const ag = cases.find(sample => sample.toolId === 'antigravity')!;
+  const agRow = preview.find((row: any) => row.toolId === ag.toolId);
+  const applied = await server.api('rename/apply', {
+    items: [{ toolId: ag.toolId, sessionId: ag.sessionId, newTitle: agRow.proposedTitle, willNativeRename: agRow.willNativeRename }],
+  });
+  assert.equal(applied.failed, 1);
+  assert.equal(applied.results[0].error, '请打开 Antigravity 后重试');
 });

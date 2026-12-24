@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync } from 'node:zlib';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import test, { type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { AgentBayLedger, assertPathWithinAllowedRoots, scanAllTools } from '../dist/index.js';
+import { AgentBayLedger, archiveItems, classifyProjectOutput, assertPathWithinAllowedRoots, scanAllTools } from '../dist/index.js';
 
 async function fixture(t: TestContext) {
   const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-adapters-'));
@@ -33,6 +34,38 @@ async function fixture(t: TestContext) {
   const scan = () => scanAllTools({ homeDir, rootOverrides, ledger, allowedArchiveRoots: [homeDir] });
   return { homeDir, rootOverrides, ledger, add, db, scan };
 }
+
+test('read-only references stay under review; shared file retains multiple sessions and tools after rebuild', async t => {
+  const {homeDir, ledger, add, scan} = await fixture(t);
+  const source = await add('project/report.md', 'final');
+  const ref = await add('project/ref.md', 'reference');
+  for (const [id, sourceTool] of [['a','Write'], ['b','Edit'], ['c','Read']]) {
+    await add('wb/artifact-index/'+id+'.json', JSON.stringify({artifacts:[
+      {uri:pathToFileURL(source).href, _meta:{sourceTool}},
+      {uri:pathToFileURL(ref).href, _meta:{sourceTool:'ReadFile'}},
+    ]}));
+  }
+  const {items, registry, allowedRoots} = await scan();
+  const doc = items.find(i => i.path === source)!;
+  assert.equal(classifyProjectOutput(items.find(i => i.path === ref)!).kind,'review');
+  assert.deepEqual(doc.additionalSessionIds,['b']);
+  const extra = registry.register({toolId:'codex', sessionId:'a', path:source, category:'artifacts',
+    riskTier:'history', locked:false, sizeBytes:5});
+  const targetDir = path.join(homeDir,'out');
+  const run = () => archiveItems({projectId:'p',targetDir,itemIds:[doc.itemId,extra.itemId],writeRedirectStub:false},
+    registry,ledger,{allowedRoots,allowedArchiveRoots:[homeDir]});
+  assert.equal((await run()).archivedCount,1);
+  assert.equal((await run()).skippedDedupeCount,2);
+  const rebuilt = new AgentBayLedger(':memory:');
+  t.after(()=>rebuilt.close());
+  assert.equal(rebuilt.rebuildArchiveIndexFromManifests([targetDir]),3);
+  assert.equal(rebuilt.rebuildArchiveIndexFromManifests([targetDir]),0);
+  const rows = rebuilt.listProjectArchives('p');
+  assert.deepEqual(rows.map(r => r.toolId+':'+r.sessionId).sort(), ['codex:a','workbuddy:a','workbuddy:b']);
+  assert.ok(rebuilt.hasOtherArchiveSource(rows[0]));
+  rebuilt.removeArchiveEntry(rows[0]);
+  assert.equal(rebuilt.listProjectArchives('p').length,2);
+});
 
 test('a denied root and partial index leave the third tool usable',async t=>{
   const {scan,add,rootOverrides}=await fixture(t);
@@ -493,4 +526,83 @@ test('Codex desktop names supersede stale JSONL without importing unrelated stat
   await add('cx/session_index.jsonl', '{"id":"c","thread_name":"stale"}');
   const snapshot = await scan();
   assert.deepEqual(snapshot.sessions.map(s => s.canonicalTitle), ['current']);
+});
+
+test('Antigravity dates parse spaced, fractional and offset timestamps and merge transcript first messages', async t => {
+  const { scan, db, add } = await fixture(t);
+  db('ag/conversation_summaries.db', [
+    'CREATE TABLE conversation_summaries(conversation_id, title, preview, workspace_uris, last_modified_time, last_user_input_time)',
+    "INSERT INTO conversation_summaries VALUES ('a', '甲', '', '', '2026-02-03 04:05:06.1234567+00:00', '2026-02-04T05:06:07+00:00')",
+    "INSERT INTO conversation_summaries VALUES ('b', '乙', '', '', '2026-02-05 06:07:08+00:00', NULL)",
+  ].join(';'));
+  await add('ag/brain/a/.system_generated/logs/transcript.jsonl', JSON.stringify({
+    type: 'USER_INPUT', content: '早', created_at: '2026-02-01 02:03:04.7654321+00:00',
+  }));
+  const { sessions } = await scan();
+  const byId = new Map(sessions.map(s => [s.sessionId, s]));
+  const a = byId.get('a')!;
+  assert.equal(a.firstMessageAt, '2026-02-01T02:03:04.765Z');
+  assert.equal(a.lastMessageAt, '2026-02-04T05:06:07.000Z');
+  assert.equal(a.dateSource, 'first-message');
+  const b = byId.get('b')!;
+  assert.equal(b.firstMessageAt, undefined);
+  assert.equal(b.lastMessageAt, '2026-02-05T06:07:08.000Z');
+  assert.equal(b.dateSource, 'last-message');
+});
+
+test('Codex threads created_at_ms and compressed transcript metadata supply dates', async t => {
+  const { scan, db, homeDir } = await fixture(t);
+  const id = '11111111-1111-4111-8111-111111111111';
+  db('cx/state_5.sqlite', [
+    'CREATE TABLE threads(id, title, created_at_ms, updated_at_ms, recency_at_ms)',
+    `INSERT INTO threads VALUES ('${id}', '压缩索引', ${Date.parse('2026-01-02T03:04:05Z')}, ` +
+      `${Date.parse('2026-01-05T06:07:08Z')}, 0)`,
+  ].join(';'));
+  const meta = JSON.stringify({
+    type: 'session_meta', payload: { id, timestamp: '2026-01-01T00:00:00Z' },
+  });
+  const file = path.join(homeDir, 'cx', 'sessions', id + '.jsonl.zst');
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, zstdCompressSync(Buffer.from(meta + '\n')));
+  const { sessions } = await scan();
+  const session = sessions.find(s => s.sessionId === id)!;
+  assert.equal(session.createdAt, '2026-01-02T03:04:05.000Z');
+  assert.equal(session.firstMessageAt, '2026-01-01T00:00:00.000Z');
+  assert.equal(session.lastMessageAt, '2026-01-05T06:07:08.000Z');
+  assert.equal(session.dateSource, 'first-message');
+});
+
+test('WorkBuddy artifact-only and transcript sessions use stored dates instead of file mtime', async t => {
+  const { scan, db, add } = await fixture(t);
+  const artifactId = '22222222-2222-4222-8222-222222222222';
+  const messageId = '33333333-3333-4333-8333-333333333333';
+  const report = await add('Project/report.md', 'x');
+  await add('wb/artifact-index/' + artifactId + '.json', JSON.stringify({
+    artifacts: [{ uri: pathToFileURL(report).href, createdAt: '2026-03-04T05:06:07Z' }],
+  }));
+  db('wb/workbuddy.db', [
+    'CREATE TABLE sessions(id, title, custom_title, cwd, created_at, last_activity_at, updated_at)',
+    `INSERT INTO sessions VALUES ('${artifactId}', '仅附件', '', '', '2026-03-04T05:06:07Z', NULL, NULL)`,
+    `INSERT INTO sessions VALUES ('${messageId}', '消息', '', '', '2026-04-01T00:00:00Z', ` +
+      "'2026-04-03T00:00:00Z', '2026-04-03T00:00:00Z')",
+  ].join(';'));
+  const transcript = await add(`wb/projects/demo/${messageId}.jsonl`, [
+    JSON.stringify({ role: 'user', timestamp: '2026-04-02T01:02:03Z', content: '第一句' }),
+    JSON.stringify({ type: 'message', createdAt: '2026-04-05T04:05:06Z', message: { role: 'assistant' } }),
+  ].join('\n'));
+  const future = new Date('2030-01-01T00:00:00Z');
+  await utimes(transcript, future, future);
+
+  const { sessions } = await scan();
+  const byId = new Map(sessions.map(s => [s.sessionId, s]));
+  const artifact = byId.get(artifactId)!;
+  assert.equal(artifact.createdAt, '2026-03-04T05:06:07.000Z');
+  assert.equal(artifact.firstMessageAt, undefined);
+  assert.equal(artifact.lastMessageAt, undefined);
+  assert.equal(artifact.dateSource, 'created-meta');
+  const message = byId.get(messageId)!;
+  assert.equal(message.createdAt, '2026-04-01T00:00:00.000Z');
+  assert.equal(message.firstMessageAt, '2026-04-02T01:02:03.000Z');
+  assert.equal(message.lastMessageAt, '2026-04-05T04:05:06.000Z');
+  assert.equal(message.dateSource, 'first-message');
 });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rename, symlink, rm, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
@@ -472,7 +473,9 @@ test('injected native rename keeps the original title searchable', async t => {
     await rm(homeDir, { recursive: true, force: true });
   });
   await mkdir(path.join(root, 'sessions'), { recursive: true });
-  await writeFile(path.join(root, 'sessions', 'demo.jsonl'), JSON.stringify({ title: 'Original' }));
+  await writeFile(path.join(root, 'sessions', 'demo.jsonl'), JSON.stringify({
+    type: 'session_meta', title: 'Original', payload: { id: 'demo', timestamp: '2026-03-07T12:00:00Z' },
+  }));
   const post = async (url: string, payload: Record<string, unknown>) => {
     const response = await app.inject({ method: 'POST', url, headers, payload });
     assert.equal(response.statusCode, 200, response.body);
@@ -481,7 +484,15 @@ test('injected native rename keeps the original title searchable', async t => {
   await post('/api/scan', {});
   const [row] = await post('/api/rename/preview', { overrides: { demo: { customTitle: 'Updated' } } });
   assert.equal(row.willNativeRename, true);
+  assert.equal(row.dateSource, 'first-message');
   assert.deepEqual(calls, []);
+  const source = path.join(root,'sessions','demo.jsonl');
+  await writeFile(source, JSON.stringify({title:'External'}));
+  const stale = await app.inject({method:'POST',url:'/api/rename/apply', headers,
+    payload:{items:[{sessionId:row.sessionId,newTitle:'Changed',expectedTitle:row.currentCanonicalTitle}]}});
+  assert.equal(stale.statusCode,409);
+  assert.deepEqual(calls, []);
+  await writeFile(source, JSON.stringify({title:'Original'}));
   const result = await post('/api/rename/apply', { items: [{ sessionId: row.sessionId, newTitle: row.proposedTitle }] });
   assert.equal(result.nativeRenamed, 1);
   assert.deepEqual(calls, [['demo', 'Updated']]);
@@ -489,6 +500,7 @@ test('injected native rename keeps the original title searchable', async t => {
   assert.equal(session.canonicalTitle, 'Updated');
   assert.equal(session.nativeTitle, 'Original');
   assert.equal(session.isLocalAlias, false);
+  await writeFile(source, JSON.stringify({title:'Updated'}));
   const again = await post('/api/rename/apply', { items: [{ sessionId: row.sessionId, newTitle: 'Final' }] });
   assert.equal(again.nativeRenamed, 1);
   const db = new DatabaseSync(ledgerDbPath, { readOnly: true });
@@ -500,6 +512,30 @@ test('injected native rename keeps the original title searchable', async t => {
   }
   const [latest] = (await app.inject({ url: '/api/search?q=Original', headers })).json().sessions;
   assert.equal(latest.canonicalTitle, 'Final');
+  await writeFile(source, JSON.stringify({title:'Final'}));
+  const [recent, older] = await post('/api/rename/history',{});
+  assert.equal(older.items[0].canUndo,false);
+  const undo = recent.items[0];
+  assert.equal(undo.canUndo,true);
+  const restored = await post('/api/rename/apply',{items:[{
+    toolId:undo.toolId,sessionId:undo.sessionId,newTitle:undo.before,expectedTitle:undo.after,willNativeRename:undo.native,
+  }]});
+  assert.equal(restored.nativeRenamed,1);
+  assert.deepEqual(calls.at(-1),['demo','Updated']);
+  await writeFile(source, JSON.stringify({title:'Updated'}));
+  const second = path.join(root,'sessions','second.jsonl');
+  await writeFile(second, JSON.stringify({title:'Before'}));
+  await post('/api/scan',{});
+  await writeFile(second, JSON.stringify({title:'External'}));
+  const mixed = await post('/api/rename/apply',{items:[
+    {sessionId:'second',expectedTitle:'Before',newTitle:'Skipped'},
+    {sessionId:'demo',expectedTitle:'Updated',newTitle:'Kept'},
+  ]});
+  assert.equal(mixed.nativeRenamed,1);
+  assert.equal(mixed.failed,1);
+  assert.match(mixed.results.find(r=>r.sessionId==='second').error,/已跳过/);
+  assert.deepEqual(calls.at(-1),['demo','Kept']);
+  assert.equal(calls.length,4);
 });
 
 test('authenticated directory registration, verified archive cleanup and removal refresh the snapshot', async t => {
@@ -606,7 +642,9 @@ test('batch rename disambiguates matching session IDs across tools and rejects a
   await post('/api/scan', {});
   const items = ['codex', 'workbuddy'].map(toolId => ({ toolId, sessionId: sharedId, newTitle: toolId }));
   const preview = await post('/api/rename/preview', { sessionIds: ['workbuddy:' + sharedId] });
-  assert.deepEqual(preview.json().map((r: { toolId: string }) => r.toolId), ['workbuddy']);
+  const previewRows = preview.json();
+  assert.deepEqual(previewRows.map((r: { toolId: string }) => r.toolId), ['workbuddy']);
+  assert.equal(previewRows[0].dateSource, 'unknown');
   for (const invalid of [[{ sessionId: sharedId, newTitle: 'ambiguous' }], [items[0], items[0]]]) {
     assert.equal((await post('/api/rename/apply', { items: invalid })).statusCode, 400);
   }
@@ -816,4 +854,98 @@ test('exclusion changes revoke old scans, jobs, previews and archives; corrupt p
   await writeFile(path.join(homeDir,'.agentbay','privacy.json'),'{');
   for(const url of ['search','archives','archive-jobs','conversations/copies'])await api(url,undefined,409);
   await api('scan',{},409);
+});
+
+test('main menu exposes conversation management, migration and archive with clear boundaries', () => {
+  const asset = (name: string) => readFileSync(new URL('../src/assets/' + name, import.meta.url), 'utf8');
+  const html = asset('index.html');
+  const app = asset('app.js');
+  const cleanup = asset('sessionCleanup.js');
+  const dialog = asset('archiveDialog.js');
+  const relocate = asset('relocate.js');
+  const organize = asset('organize.js');
+  assert.match(html, /id="moreModes"/);
+  assert.match(app, /sessions: '对话管理', migrate: '数据迁移', archive: '对话归档'/);
+  assert.match(app, /const primaryModes = \['sessions', 'migrate', 'archive'\]/);
+  assert.match(app, /mode = 'sessions'/);
+  assert.match(app, /本机别名/);
+  assert.match(cleanup, /获取三端对话/);
+  assert.match(cleanup, /增量导出 Markdown/);
+  assert.match(cleanup, /压缩副本/);
+  assert.match(dialog, /预览归档/);
+  assert.doesNotMatch(dialog, /确认复制/);
+  assert.match(dialog, /当前分类或筛选外/);
+  assert.match(organize, /项已选在当前筛选外/);
+  assert.match(relocate, /仅支持真实归档库换盘或重新定位/);
+  assert.match(relocate, /不改助手活动目录/);
+});
+
+test('archive staging auto-checks the stub, restores its prior state, and submits the live checkbox', () => {
+  const asset = (name: string) => readFileSync(new URL('../src/assets/' + name, import.meta.url), 'utf8');
+  const app = asset('app.js');
+  const dialog = asset('archiveDialog.js');
+  assert.match(dialog, /onConflict: 'version', writeRedirectStub: false, trashSourceAfterVerify: false/);
+  assert.match(dialog, /const stagingPreviewWarning = '移走原件后，WorkBuddy、Codex、Antigravity 历史对话中的文件预览可能失效。搬家纸条仅记录新位置，无法修复旧链接。如需保留原预览，请使用默认复制归档。';/);
+  assert.match(dialog, /const archiveOptionsRow = archiveOptions\(\);/);
+  assert.match(dialog, /const stubToggle = archiveOptionsRow\.stubToggle;/);
+  assert.match(dialog, /let stubBeforeTrash = stubToggle\.checked;/);
+  assert.match(dialog, /if \(trashSource\.checked\) \{[\s\S]*?stubBeforeTrash = stubToggle\.checked;[\s\S]*?stubToggle\.checked = true;[\s\S]*?stub = true;[\s\S]*?\} else \{[\s\S]*?stubToggle\.checked = stubBeforeTrash;[\s\S]*?stub = stubBeforeTrash;[\s\S]*?\}/);
+  assert.doesNotMatch(dialog, /stubToggle\.disabled\s*=/);
+  assert.match(dialog, /writeRedirectStub: stubToggle\.checked, trashSourceAfterVerify: trashSource\.checked/);
+  const hint = dialog.slice(dialog.indexOf('const advanced'), dialog.indexOf('const resultNote'));
+  assert.match(hint, /同盘暂存 7 天后移入系统回收站/);
+  assert.match(hint, /stagingPreviewWarning/);
+  const confirm = dialog.slice(dialog.indexOf('if (trashSource.checked) {'), dialog.indexOf('if (path.value.trim() !== p.archiveTargetDir)'));
+  assert.match(confirm, /同盘暂存 7 天后移入系统回收站/);
+  assert.match(confirm, /stagingPreviewWarning/);
+  assert.match(app, /function archiveOptions\(\) \{[\s\S]*?const stubToggle = check\('原处留搬家纸条', stub, v => \{ stub = v; \}\);/);
+  assert.match(app, /const row = box\('line options', options, el\('label', '', stubToggle, '原处留搬家纸条'\)\);/);
+  assert.match(app, /row\.stubToggle = stubToggle;/);
+});
+
+test('POST /api/scattered enforces consent, safety checks, and stays read-only outside scan registry', async t => {
+  const homeDir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-scattered-'));
+  const root = path.join(homeDir, 'codex');
+  const rootOverrides = { codex: root, workbuddy: path.join(homeDir, 'workbuddy'), antigravity: path.join(homeDir, 'antigravity') };
+  for (const dir of Object.values(rootOverrides)) await mkdir(dir, { recursive: true });
+  await mkdir(path.join(root, 'sessions'), { recursive: true });
+  const { app } = createServer({ token, homeDir, rootOverrides, ledgerDbPath: ':memory:' });
+  t.after(async () => { await app.close(); await rm(homeDir, { recursive: true, force: true }); });
+  const desktop = path.join(homeDir, 'Desktop');
+  const downloads = path.join(homeDir, 'Downloads');
+  await mkdir(desktop, { recursive: true });
+  await mkdir(downloads, { recursive: true });
+  await writeFile(path.join(desktop, 'codex-report.md'), 'secret text');
+  await writeFile(path.join(desktop, 'unrelated.txt'), 'ignore');
+  await writeFile(path.join(downloads, 'workbuddy_export.zip'), 'zip');
+  const outside = path.join(homeDir, 'outside-link-target');
+  await mkdir(outside, { recursive: true });
+  await writeFile(path.join(outside, 'antigravity-leak.txt'), 'leak');
+  await symlink(outside, path.join(desktop, 'antigravity-link.txt'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+
+  const post = (url: string, payload: unknown, code = 200) =>
+    app.inject({ method: 'POST', url, headers, payload }).then(res => {
+      assert.equal(res.statusCode, code, url + ' ' + res.body);
+      return res.json();
+    });
+
+  await post('/api/scattered', { location: 'desktop', consent: false }, 400);
+  await post('/api/scattered', { location: 'desktop' }, 400);
+  await post('/api/scattered', { location: '../secret', consent: true }, 403);
+  await post('/api/scattered', { location: 'temp', consent: true }, 403);
+
+  const res = await post('/api/scattered', { location: 'desktop', consent: true });
+  assert.equal(res.relative, 'Desktop');
+  assert.deepEqual(res.rows.map((r: { name: string }) => r.name), ['codex-report.md']);
+  assert.equal(res.partial, false);
+  assert.doesNotMatch(JSON.stringify(res), /secret text|unrelated\.txt|antigravity-leak/);
+
+  const scanRes = await post('/api/scan', {});
+  assert.doesNotMatch(JSON.stringify(scanRes.items), /codex-report\.md/);
+  await writeFile(path.join(root, 'sessions', 'keep.jsonl'), JSON.stringify({ title: 'Keep' }));
+  const privacy = await app.inject({ url: '/api/privacy', headers }).then(r => r.json());
+  await post('/api/privacy', { excluded: [downloads], revision: privacy.revision });
+  await post('/api/scattered', { location: 'downloads', consent: true }, 403);
+  assert.equal(await readFile(path.join(desktop, 'codex-report.md'), 'utf8'), 'secret text');
 });

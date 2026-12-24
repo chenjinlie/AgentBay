@@ -2,6 +2,7 @@ import path from 'node:path';
 import { lstat } from 'node:fs/promises';
 import {
   archiveTargetFile, scanIdentity, digest, existingDigest, filesUnder, portablePath, readArchiveManifest,
+  findVerifiedArchiveCopy, verifiedArchiveFile,
   type AgentBayLedger, type ArchiveManifestEntry, type ScanItem, type ScanRegistry,
 } from '@agentbay/core';
 import { category } from './archiveJobs.js';
@@ -11,6 +12,7 @@ export interface ArchivePreviewFile {
   itemId: string;
   path: string;
   previousPath?: string;
+  sameContentName?: string;
   status: ArchivePreviewStatus;
 }
 
@@ -40,18 +42,41 @@ export async function previewArchive(options: PreviewOptions) {
   const planned = new Map<string, string>();
   const archived = new Map<string, ArchiveManifestEntry[]>();
   const archivedPathCounts = new Map<string, number>();
+  const known = new Map<string, ArchiveManifestEntry[]>();
+  const seenNames = new Map<string, string>();
+  const hashes = new Map<string, string>();
   for (const entry of ledger.listProjectArchives(projectId)) {
+    if (!denied(entry.originalPath) && !denied(entry.archivedPath)) {
+      const matches = known.get(entry.sha256) ?? [];
+      matches.push(entry);
+      known.set(entry.sha256, matches);
+    }
     const rows = archived.get(entry.originalPath);
     if (rows) rows.push(entry); else archived.set(entry.originalPath, [entry]);
     archivedPathCounts.set(entry.archivedPath, (archivedPathCounts.get(entry.archivedPath) ?? 0) + 1);
   }
-  const manifests = new Map<string, { entries?: ArchiveManifestEntry[]; error?: boolean }>();
-  function manifestFor(dir: string) {
+  interface ManifestIndex {
+    entries?: ArchiveManifestEntry[];
+    bySource?: Map<string, ArchiveManifestEntry[]>;
+    error?: boolean;
+  }
+  const manifests = new Map<string, ManifestIndex>();
+  function manifestFor(dir: string): ManifestIndex {
     let pending = manifests.get(dir);
     if (!pending) {
       try {
         const manifest = readArchiveManifest(dir);
-        pending = manifest && manifest.projectId !== projectId ? {error:true} : {entries:manifest?.entries};
+        if (manifest && manifest.projectId !== projectId) {
+          pending = {error:true};
+        } else {
+          const entries = manifest?.entries;
+          const bySource = new Map<string, ArchiveManifestEntry[]>();
+          for (const entry of entries ?? []) {
+            const list = bySource.get(entry.originalPath);
+            if (list) list.push(entry); else bySource.set(entry.originalPath, [entry]);
+          }
+          pending = {entries, bySource};
+        }
       } catch { pending = {error:true}; }
       manifests.set(dir, pending);
     }
@@ -82,8 +107,8 @@ export async function previewArchive(options: PreviewOptions) {
       const rows = archived.get(source) ?? [];
       let oldEntry = [...rows].reverse().find(entry => path.dirname(entry.archivedPath) === dir);
       if (!oldEntry) {
-        oldEntry = [...(manifest.entries ?? [])].reverse().find(entry =>
-          entry.originalPath === source && path.dirname(entry.archivedPath) === dir);
+        oldEntry = [...(manifest.bySource?.get(source) ?? [])].reverse().find(entry =>
+          path.dirname(entry.archivedPath) === dir);
       }
       if (oldEntry && (denied(oldEntry.originalPath) || denied(oldEntry.archivedPath)))
         return unavailable(item, dir, source);
@@ -91,6 +116,7 @@ export async function previewArchive(options: PreviewOptions) {
       const before = await lstat(source, { bigint: true });
       if (!before.isFile() || (item.scanIdentity && scanIdentity(await lstat(source)) !== item.scanIdentity)) throw new Error('Not a regular file');
       const sha = await digest(source);
+      hashes.set(source, sha);
       const after = await lstat(source, { bigint: true });
       if (before.ino !== after.ino || before.dev !== after.dev || before.ctimeNs !== after.ctimeNs ||
           before.size !== after.size || after.isSymbolicLink())
@@ -113,6 +139,20 @@ export async function previewArchive(options: PreviewOptions) {
             if (shared) oldState = 'shared';
           } catch { oldState = 'unavailable'; }
         }
+      }
+
+      const rootManifest = dir === targetDir ? manifest : manifestFor(targetDir);
+      const candidates = [
+        ...rows,
+        ...(manifest.bySource?.get(source) ?? []),
+        ...(rootManifest.error || dir === targetDir ? [] : rootManifest.bySource?.get(source) ?? []),
+      ].filter(entry => entry.originalPath === source && !denied(entry.originalPath) && !denied(entry.archivedPath));
+      const existingCopy = await findVerifiedArchiveCopy(
+        projectId, targetDir, source, item.toolId, sha, candidates);
+      if (existingCopy) {
+        const key = pathKey(existingCopy.archivedPath);
+        if (!planned.has(key)) planned.set(key, sha);
+        return { itemId: item.itemId, path: portablePath(existingCopy.archivedPath), status: 'duplicate' };
       }
 
       if (oldEntry && oldState === 'unavailable') {
@@ -179,7 +219,24 @@ export async function previewArchive(options: PreviewOptions) {
       for await (const source of filesUnder(item.path, allowedRoots, !!item.isDirectoryGroup, denied)) {
         found = true;
         if (denied(source)) continue;
-        files.push(await inspect(item, source, dir));
+        const row = await inspect(item, source, dir);
+        const sha = hashes.get(source);
+        if (sha && row.status !== 'unavailable' && row.status !== 'skip') {
+          const name = path.basename(source);
+          const prior = seenNames.get(sha);
+          if (prior && pathKey(prior) !== pathKey(name)) row.sameContentName = prior;
+          else {
+            for (const entry of known.get(sha) ?? []) {
+              const other = path.basename(entry.originalPath);
+              if (pathKey(other) !== pathKey(name) && await verifiedArchiveFile(entry.archivedPath, targetDir, sha)) {
+                row.sameContentName = other;
+                break;
+              }
+            }
+          }
+          if (!prior) seenNames.set(sha, name);
+        }
+        files.push(row);
       }
     } catch (error) { failure = error; }
     if (!found) {

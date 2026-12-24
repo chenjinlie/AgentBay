@@ -18,6 +18,8 @@ export interface ScanItem {
   fileCount?: number;
   isDirectoryGroup?: boolean;
   isWorkspaceFile?: boolean;
+  additionalSessionIds?: string[];
+  readOnlyEvidence?: boolean;
   riskTier: RiskTier;
   category: string;
   projectId?: string;
@@ -32,6 +34,9 @@ export interface ScanItem {
 
 export interface SessionRecord {
   createdAt?: string;
+  firstMessageAt?: string;
+  lastMessageAt?: string;
+  dateSource?: 'first-message' | 'last-message' | 'created-meta' | 'unknown';
   sessionId: string;
   toolId: ToolId;
   canonicalTitle: string;

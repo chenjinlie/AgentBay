@@ -17,19 +17,19 @@
     },
     {
       "pattern": "tmp/**",
-      "riskTier": "safe",
+      "riskTier": "protected",
       "category": "temp",
       "description": "Temporary scratch directory."
     },
     {
       "pattern": ".tmp/**",
-      "riskTier": "safe",
+      "riskTier": "protected",
       "category": "temp",
       "description": "Hidden temporary staging files."
     },
     {
       "pattern": "..codex-global-state.json.bak.tmp-*",
-      "riskTier": "safe",
+      "riskTier": "protected",
       "category": "temp",
       "description": "Orphaned temporary backup fragments."
     },

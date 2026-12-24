@@ -41,6 +41,12 @@ AgentBay 根据对话记录里的工作目录归集项目，再结合工具记�
 
 想一次处理多个项目时，去「工作台」点「开始整理」。清单里可以分别选择对话改名、将问答保存为 Markdown、复制项目文件。默认不勾选任何项目，确认后才执行。这一步不会清理文件，也不会调用模型。
 
+### 保护自定义记忆目录
+
+在需要保留的目录内创建空文件 `.agentbay-protect`，然后重新扫描。例如在 PowerShell 中运行 `New-Item -ItemType File -Path 'D:\Notes\.agentbay-protect'`。该目录和所有下级目录都受保护，包括从更深的子目录开始扫描。移除自建标记并重新扫描可解除自定义保护。请将归档目标设在保护区外。
+
+默认保护路径段 `projects/记忆`、`projects/memory`、`.codex/memories`、`.memory-runtime`、`.agentbay-memory` 和文件名 `AGENTS.md`、`MEMORY.md`、`CLAUDE.md`、`GEMINI.md`。自定义路径需主动标记。保护用于工作区文件扫描、文件归档和回收站清理，旧计划执行时也会复查。它不限制其他程序读取，不会自动恢复已归档文件。请先停止正在进行的操作再调整标记。旧版本需要更新并重启。
+
 ### 换硬盘或清理空间
 
 - **归档库换盘时**，在项目里点「重定位归档库」。旧库还在时，可以复制到新空目录并保留旧库。如果已经手动搬好，选择重定位，填写原路径和新路径。点「核对文件」，确认无误后再应用。如果只修改项目的归档位置，已有归档不会随之搬走。
@@ -109,6 +115,12 @@ A handoff references local paths. If the next assistant cannot access them, prov
 For one project, **明确产出** preselects new or changed documents with a known source in that project alone. **全部项目资料** broadens the selection but still preselects only new or changed documents. Select code and images manually or use **自定义选择** to pick individual files.
 
 For several projects, click **开始整理** on the dashboard. Select the title changes, Markdown transcripts and file copies you want, then review and confirm. Nothing is selected by default. This workflow performs no cleanup and makes no model calls.
+
+### Protect custom memory folders
+
+Create an empty `.agentbay-protect` file in the folder to retain, then rescan. The whole subtree is protected even when scanning from a nested folder. Keep archive destinations outside the tree. Remove the marker and rescan to lift custom protection.
+
+Built-in path segments are `projects/记忆`, `projects/memory`, `.codex/memories`, `.memory-runtime`, and `.agentbay-memory`. Reserved names are `AGENTS.md`, `MEMORY.md`, `CLAUDE.md`, and `GEMINI.md`. Mark other locations explicitly. Protection covers workspace file scans, file archiving and trash cleanup, including execution of saved plans. It does not control other readers or restore previous archives. Stop active jobs before changing markers. Upgrade and restart older builds.
 
 ### Move archives and manage disk space
 

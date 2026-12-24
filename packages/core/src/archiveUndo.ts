@@ -1,7 +1,7 @@
 import { link, lstat, mkdir, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { digest } from './archiver.js';
-import { rejectSymlinkOrJunction } from './security.js';
+import { archiveProtected, rejectSymlinkOrJunction } from './security.js';
 
 /** The caller must record ownership of a newly created target before staging. */
 export type UndoFile = { source: string; target: string; sha256: string; stage?: string };
@@ -84,6 +84,7 @@ async function cleanup(stage: string) {
 export async function stageOriginal(file: UndoFile) {
   checkPaths(file);
   const { source, target, stage, sha256 } = file;
+  if (archiveProtected(source) || archiveProtected(target)) throw new Error('Protected source or destination');
   if (!stage) throw new Error('缺少暂存路径');
   await verified(target, sha256);
   await rejectSymlinkOrJunction(path.dirname(source));
@@ -126,6 +127,7 @@ export async function expireStaged(files: UndoFile[], trashFn = recycle, require
   const pending = new Set<string>();
   for (const file of files) {
     checkPaths(file);
+    if (archiveProtected(file.source)) throw new Error('Protected source');
     const { stage, sha256, target } = file;
     if (!stage || !await inspect(stage)) {
       if (requireAll) throw new Error('暂存文件缺失');

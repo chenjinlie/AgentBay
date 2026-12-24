@@ -1,15 +1,17 @@
 import { openCodexState } from './nativeIndex.js';
 import { randomUUID, createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
 import { detectStaleArchives } from './staleness.js';
 import type { AgentBayLedger } from './ledger.js';
 import type { PrivacyScope } from './privacy.js';
 import { classifyRelativePath, loadToolRules, type ToolRuleFile } from './rules.js';
 import { assertSafeArchiveTargetDir } from './manifest.js';
-import { assertPathWithinAllowedRoots, isRedirectStub, rejectSymlinkOrJunction } from './security.js';
+import { archiveProtected, managedName, assertPathWithinAllowedRoots, isRedirectStub, rejectSymlinkOrJunction } from './security.js';
 import type { ScanItem, SessionRecord, ToolAdapter, ToolId } from './types.js';
 
 type LockCheck = (item: ScanItem) => Promise<boolean>;
@@ -40,6 +42,7 @@ export class ScanRegistry {
 }
 
 interface ScanOptions {
+  expandCaches?: boolean;
   privacy?: PrivacyScope;
   allowedArchiveRoots?: string[];
   rulesDir?: string;
@@ -194,7 +197,9 @@ function inferSession(rel: string, tool: ToolId): string | undefined {
   // Antigravity stores one SQLite database per conversation plus its -shm/-wal sidecars.
   // Without stripping those suffixes the trailing UUID is never matched and every file becomes its own session.
   const name = tool === 'antigravity' ? match[1].replace(/\.(?:db|sqlite)(?:-(?:shm|wal|journal))?$/i, '') : match[1];
-  const stem = name.replace(/\.(?:jsonl?|pb|bin|md)$/i, '');
+  const stem = name
+    .replace(/\.(?:jsonl?|pb|bin|md)?\.zst$/i, '')
+    .replace(/\.(?:jsonl?|pb|bin|md)$/i, '');
   const id = stem.match(/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i)?.[0];
   // WorkBuddy session ids are UUIDs stored in workbuddy.db. Loose files under sessions/
   // (gc_*.json, *.sqlite-wal, numeric leftovers) are not sessions and cannot be renamed.
@@ -255,6 +260,67 @@ async function readHeader(file: string, limit: number, requireComplete = false):
   } finally {
     await handle.close();
   }
+}
+
+async function readTail(file: string, limit: number): Promise<string> {
+  const handle = await open(file, 'r').catch(() => undefined);
+  if (!handle) return '';
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, limit);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+    return buffer.toString('utf8', 0, bytesRead);
+  } catch {
+    return '';
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readZstdHeader(file: string, limit: number): Promise<string> {
+  const handle = await open(file, 'r').catch(() => undefined);
+  let compressed: Buffer | undefined;
+  if (handle) {
+    try {
+      const { size } = await handle.stat();
+      compressed = Buffer.alloc(Math.min(size, 4 * 1024 * 1024));
+      const { bytesRead } = await handle.read(compressed, 0, compressed.length, 0);
+      compressed = compressed.subarray(0, bytesRead);
+    } catch {
+      compressed = undefined;
+    } finally {
+      await handle.close();
+    }
+  }
+  if (!compressed?.length) return '';
+  try {
+    return zstdDecompressSync(compressed).toString('utf8').slice(0, limit);
+  } catch { /* Large frames can be truncated; decode them as a stream. */ }
+  return new Promise(resolve => {
+    let settled = false;
+    let length = 0;
+    const chunks: Buffer[] = [];
+    const source = createReadStream(file);
+    const stream = source.pipe(createZstdDecompress());
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      source.destroy();
+      stream.destroy();
+      resolve(Buffer.concat(chunks).toString('utf8').slice(0, limit));
+    };
+    stream.on('data', (chunk: Buffer) => {
+      const newline = chunk.indexOf(10);
+      const piece = newline >= 0 ? chunk.subarray(0, newline + 1) : chunk;
+      chunks.push(piece);
+      length += piece.length;
+      if (newline >= 0 || length >= limit) finish();
+    });
+    stream.on('end', finish);
+    stream.on('error', finish);
+    source.on('error', finish);
+  });
 }
 
 function decodePbtxtString(raw: string): string {
@@ -357,19 +423,25 @@ function firstUserTopic(text: string, tool: 'codex' | 'antigravity'): string | u
 }
 
 async function metadata(file: string, inferTopic: boolean, size: number): Promise<Record<string, unknown>> {
-  if (!/\.jsonl?$/i.test(file)) return {};
+  const compressed = /\.jsonl\.zst$/i.test(file);
+  if (!compressed && !/\.jsonl?$/i.test(file)) return {};
   const headerLimit = 64 * 1024;
-  const text = await readHeader(file, headerLimit);
+  const text = compressed ? await readZstdHeader(file, headerLimit) : await readHeader(file, headerLimit);
   let value;
   try {
-    value = JSON.parse(/\.jsonl$/i.test(file) ? text.split('\n', 1)[0] : text);
+    value = JSON.parse(compressed || /\.jsonl$/i.test(file) ? text.split('\n', 1)[0] : text);
   } catch { /* A damaged header need not invalidate later messages. */ }
-  let suggestedTopic = inferTopic ? firstUserTopic(text, 'codex') : undefined;
-  if (inferTopic && !suggestedTopic && size > headerLimit) {
+  let suggestedTopic = inferTopic && !compressed ? firstUserTopic(text, 'codex') : undefined;
+  if (inferTopic && !suggestedTopic && !compressed && size > headerLimit) {
     // Developer instructions can span the header boundary before the first user message.
     suggestedTopic = firstUserTopic(await readHeader(file, Math.min(size, 512 * 1024)), 'codex');
   }
-  return { ...value, ...value?.payload, suggestedTopic };
+  const record = value?.type === 'session_meta' ? value : undefined;
+  const firstMessageAt = record ? sessionDate(record.payload?.timestamp ?? record.timestamp) : undefined;
+  return {
+    ...value, ...value?.payload, suggestedTopic,
+    ...(firstMessageAt ? { firstMessageAt } : {}),
+  };
 }
 
 async function antigravityTopic(root: string, rel: string, file: string, meta: Record<string, unknown>,
@@ -391,6 +463,66 @@ async function antigravityTopic(root: string, rel: string, file: string, meta: R
   if (!/^brain\/[^/]+\/[^/]+$/i.test(rel)) return;
   if (/\.metadata\.json$/i.test(rel)) return topic(meta.summary);
   if (/\.(?:md|markdown)$/i.test(rel)) return topic((await readHeader(file, 4096)).match(/^#+[ \t]+(.+)$/m)?.[1]);
+}
+
+async function antigravityTranscriptDates(root: string, rel: string,
+  cache: Map<string, { firstMessageAt?: string; lastMessageAt?: string }>) {
+  const folder = rel.match(/^brain\/([^/]+)\//i)?.[1];
+  if (!folder) return {};
+  const cached = cache.get(folder);
+  if (cached) return cached;
+  const result: { firstMessageAt?: string; lastMessageAt?: string } = {};
+  cache.set(folder, result);
+  const transcript = path.join(root, 'brain', folder, '.system_generated', 'logs', 'transcript.jsonl');
+  try {
+    assertPathWithinAllowedRoots(transcript, [root]);
+    await rejectSymlinkOrJunction(transcript);
+    if (!(await lstat(transcript)).isFile()) return result;
+    for (const line of (await readHeader(transcript, 128 * 1024)).split('\n')) {
+      try {
+        const row = JSON.parse(line);
+        const date = sessionDate(row?.created_at ?? row?.timestamp ?? row?.payload?.created_at ?? row?.payload?.timestamp);
+        if (!date) continue;
+        result.firstMessageAt = earlierDate(result.firstMessageAt, date);
+        result.lastMessageAt = laterDate(result.lastMessageAt, date);
+      } catch { /* Skip malformed or truncated rows. */ }
+    }
+  } catch { /* The transcript is optional. */ }
+  return result;
+}
+
+function workbuddyMessageDate(row: any): string | undefined {
+  const type = typeof row?.type === 'string' ? row.type.toLowerCase() : '';
+  const role = typeof (row?.role ?? row?.message?.role) === 'string'
+    ? String(row.role ?? row.message.role).toLowerCase() : '';
+  if (role !== 'user' && role !== 'assistant' && type !== 'message' && type !== 'user_message' && type !== 'assistant_message') {
+    return undefined;
+  }
+  return sessionDate(row?.timestamp ?? row?.created_at ?? row?.createdAt ?? row?.payload?.timestamp);
+}
+
+async function workbuddyTranscriptDates(file: string) {
+  const result: { firstMessageAt?: string; lastMessageAt?: string } = {};
+  for (const line of (await readHeader(file, 64 * 1024)).split('\n')) {
+    try {
+      const date = workbuddyMessageDate(JSON.parse(line));
+      if (date) {
+        result.firstMessageAt = earlierDate(result.firstMessageAt, date);
+        break;
+      }
+    } catch { /* Skip malformed or truncated rows. */ }
+  }
+  const lines = (await readTail(file, 64 * 1024)).split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const date = workbuddyMessageDate(JSON.parse(lines[i]));
+      if (date) {
+        result.lastMessageAt = date;
+        break;
+      }
+    } catch { /* The tail may start in the middle of a line. */ }
+  }
+  return result;
 }
 
 function isSubagentTranscript(text: string): boolean {
@@ -436,6 +568,8 @@ async function isAntigravitySubagent(root: string, folder: string, cache: Map<st
 
 interface ExternalSessionMeta {
   createdAt?: string;
+  firstMessageAt?: string;
+  lastMessageAt?: string;
   title?: string;
   cwd?: string;
   suggestedTopic?: string;
@@ -443,16 +577,52 @@ interface ExternalSessionMeta {
 }
 
 function sessionDate(raw: unknown) {
+  if (typeof raw === 'boolean' || raw === null || raw === undefined || raw === '') return undefined;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (/^\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?$/i.test(text)) {
+      const millis = Date.parse(text.replace(' ', 'T')
+        .replace(/(\.\d{3})\d+/, '$1')
+        .replace(/([+-]\d\d)(\d\d)$/, '$1:$2'));
+      return Number.isFinite(millis) && millis > 0 && millis < 253402300800000
+        ? new Date(millis).toISOString() : undefined;
+    }
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return undefined;
+  }
   let millis = Number(raw);
-  if (typeof raw === 'string' && /^\d{4}-\d\d-\d\dT/.test(raw)) millis = Date.parse(raw);
-  else if (millis < 1e11) millis *= 1000;
+  if (!Number.isFinite(millis)) return undefined;
+  if (millis < 1e11) millis *= 1000;
   return Number.isSafeInteger(millis) && millis > 0 && millis < 253402300800000
     ? new Date(millis).toISOString() : undefined;
 }
 
+function earlierDate(a?: string, b?: string) {
+  if (!a) return b;
+  if (!b) return a;
+  return Date.parse(a) <= Date.parse(b) ? a : b;
+}
+
+function laterDate(a?: string, b?: string) {
+  if (!a) return b;
+  if (!b) return a;
+  return Date.parse(a) >= Date.parse(b) ? a : b;
+}
+
+async function hasCodexTranscript(root: string, id: string) {
+  for (const folder of ['sessions', 'archived_sessions']) {
+    const names = await readdir(path.join(root, folder), { recursive: true }).catch(() => []);
+    if (names.some(name => {
+      const stem = path.basename(String(name))
+        .replace(/\.zst$/i, '').replace(/\.jsonl?$/i, '');
+      return stem === id || stem.endsWith('-' + id) || stem.endsWith('_' + id);
+    })) return true;
+  }
+  return false;
+}
+
 async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames: Map<string, string>, partial: () => void) {
-  const result = new Map<string, ExternalSessionMeta & { updatedAt: string }>();
-  function merge(id: unknown, values: ExternalSessionMeta, mtime: number) {
+  const result = new Map<string, ExternalSessionMeta>();
+  function merge(id: unknown, values: ExternalSessionMeta) {
     if (typeof id !== 'string' || !id.trim()) return;
     const prev = result.get(id);
     const title = values.title || prev?.title;
@@ -460,7 +630,9 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
       title, cwd: values.cwd || prev?.cwd,
       createdAt: values.createdAt ?? prev?.createdAt,
       suggestedTopic: title ? undefined : prev?.suggestedTopic || values.suggestedTopic,
-      updatedAt: values.updatedAt ?? prev?.updatedAt ?? new Date(mtime).toISOString(),
+      firstMessageAt: earlierDate(values.firstMessageAt, prev?.firstMessageAt),
+      lastMessageAt: laterDate(values.lastMessageAt, prev?.lastMessageAt),
+      updatedAt: laterDate(values.updatedAt, prev?.updatedAt),
     });
   }
   if (toolId === 'codex') {
@@ -473,7 +645,7 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
         try {
           const row = JSON.parse(line);
           const updatedAt = Number.isFinite(Date.parse(row.updated_at)) ? new Date(row.updated_at).toISOString() : undefined;
-          merge(row.id, { title: sanitizeTitle(row.thread_name), createdAt: sessionDate(row.created_at), updatedAt }, stat.mtimeMs);
+          merge(row.id, { title: sanitizeTitle(row.thread_name), createdAt: sessionDate(row.created_at), updatedAt });
         } catch { if (line.trim()) partial(); }
       }
     } catch { partial(); }
@@ -481,12 +653,22 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
     const state = await openCodexState(root, true).catch(() => undefined);
     if (state) {
       try {
-        const rows = state.db.prepare('SELECT id, ' + (state.hasName ? 'name' : 'title') + ' AS label FROM threads');
+        const columns = new Set(state.db.prepare('PRAGMA table_info(threads)').all().map(c => String(c.name)));
+        const times = ['created_at_ms', 'updated_at_ms', 'recency_at_ms'].filter(key => columns.has(key));
+        const rows = state.db.prepare('SELECT id, ' + (state.hasName ? 'name' : 'title') + ' AS label' +
+          times.map(key => ', ' + key).join('') + ' FROM threads');
         for (const row of rows.iterate()) {
-          const existing = result.get(String(row.id));
+          const id = String(row.id);
+          // State-only rows for deleted or unrelated threads must not become sessions.
+          if (!result.has(id) && !await hasCodexTranscript(root, id)) continue;
           const label = sanitizeTitle(row.label);
-          if (existing && label) existing.title = label;
-          else if (label) codexNames.set(String(row.id), label);
+          const updatedAt = laterDate(sessionDate(row.updated_at_ms), sessionDate(row.recency_at_ms));
+          merge(id, {
+            title: label,
+            createdAt: columns.has('created_at_ms') ? sessionDate(row.created_at_ms) : undefined,
+            lastMessageAt: updatedAt, updatedAt,
+          });
+          if (label) codexNames.set(id, label);
         }
       } catch { /* Older Codex versions may only expose the JSONL index. */ }
       finally { state.db.close(); }
@@ -515,33 +697,39 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
           (deleted ? ' WHERE coalesce(deleted_at,0)<=0' : '')).iterate();
         for (const row of rows) {
           // Database mtime changes for unrelated sessions. Only use per-session evidence.
-          const latest = times.map(key => sessionDate(row[key]) ?? '').sort().at(-1);
-          merge(row.id, { updatedAt: latest ?? '', createdAt: sessionDate(row.created_at),
+          const updatedAt = times.map(key => sessionDate(row[key])).filter((v): v is string => !!v).sort().at(-1);
+          merge(row.id, { updatedAt, createdAt: sessionDate(row.created_at),
+            lastMessageAt: columns.has('last_activity_at') ? sessionDate(row.last_activity_at) : undefined,
             title: sanitizeTitle(row.custom_title) || sanitizeTitle(row.title),
-            cwd: firstWorkspace(row.cwd) }, stat.mtimeMs);
+            cwd: firstWorkspace(row.cwd) });
         }
       } else {
         // Prefer user text over a summary preview. Older FTS indexes omit user_body.
         try {
-          let fts;
-          try {
-            fts = db.prepare('SELECT conversation_id, title, workspace, project, user_body FROM conversations_fts');
-          } catch {
-            fts = db.prepare('SELECT conversation_id, title, workspace, project FROM conversations_fts');
-          }
+          const columns = new Set(db.prepare('PRAGMA table_info(conversations_fts)').all().map(c => String(c.name)));
+          const fields = ['conversation_id', 'title', 'workspace', 'project',
+            ...['user_body', 'last_modified_time', 'last_step_created_at'].filter(key => columns.has(key))];
+          const fts = db.prepare('SELECT ' + fields.join(', ') + ' FROM conversations_fts');
           for (const row of fts.iterate()) {
+            const lastMessageAt = laterDate(sessionDate(row.last_modified_time), sessionDate(row.last_step_created_at));
             merge(row.conversation_id, {
               title: sanitizeTitle(row.title), suggestedTopic: topic(row.user_body),
               cwd: firstWorkspace(row.workspace) || firstWorkspace(row.project),
-            }, stat.mtimeMs);
+              lastMessageAt, updatedAt: lastMessageAt,
+            });
           }
         } catch { /* The summary index may still be available. */ }
         try {
-          const rows = db.prepare('SELECT conversation_id, title, preview, workspace_uris FROM conversation_summaries');
+          const columns = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map(c => String(c.name)));
+          const fields = ['conversation_id', 'title', 'preview', 'workspace_uris',
+            ...['last_modified_time', 'last_user_input_time'].filter(key => columns.has(key))];
+          const rows = db.prepare('SELECT ' + fields.join(', ') + ' FROM conversation_summaries');
           for (const row of rows.iterate()) {
+            const lastMessageAt = laterDate(sessionDate(row.last_modified_time), sessionDate(row.last_user_input_time));
             merge(row.conversation_id, {
               title: sanitizeTitle(row.title), suggestedTopic: topic(row.preview), cwd: firstWorkspace(row.workspace_uris),
-            }, stat.mtimeMs);
+              lastMessageAt, updatedAt: lastMessageAt,
+            });
           }
         } catch { /* Annotations remain usable without a summary index. */ }
       }
@@ -559,7 +747,7 @@ async function loadExternalSessionMeta(toolId: ToolId, root: string, codexNames:
       const annotation = await readHeader(file, 64 * 1024);
       const field = annotation.match(/^[ \t]*title[ \t]*:[ \t]*(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)')/m);
       const raw = field?.[1] ?? field?.[2];
-      if (raw) merge(path.basename(name, '.pbtxt'), { title: sanitizeTitle(decodePbtxtString(raw)) }, stat.mtimeMs);
+      if (raw) merge(path.basename(name, '.pbtxt'), { title: sanitizeTitle(decodePbtxtString(raw)) });
     }
   }
   return result;
@@ -602,6 +790,8 @@ function artifactPath(uri: unknown) {
 
 interface IndexedArtifact {
   file: string;
+  writers: Set<string>;
+  readOnly: boolean;
   sessionId: string;
   cwd?: string;
   timestamp: number;
@@ -631,8 +821,13 @@ async function collectArtifacts(root: string, meta: Map<string, ExternalSessionM
           const timestamp = typeof date === 'number' || typeof date === 'string' ? new Date(date).getTime() || 0 : 0;
           const key = pathKey(file);
           const prior = candidates.get(key);
-          if (!prior || timestamp > prior.timestamp || (timestamp === prior.timestamp && sessionId < prior.sessionId)) {
-            candidates.set(key, { file, sessionId, cwd: meta.get(sessionId)?.cwd, timestamp });
+          const readOnly = /^(?:read(?:[_-]?file)?|view(?:[_-]?file)?|open[_-]?file|cat|get[_-]?file|file[_-]?read)$/i.test(
+            String(artifact?._meta?.sourceTool ?? artifact?.sourceTool ?? '')) || artifact?._meta?.readOnly === true;
+          const writers = prior?.writers ?? new Set<string>();
+          if (!readOnly) writers.add(sessionId);
+          if (!prior || (prior.readOnly && !readOnly) || (prior.readOnly === readOnly &&
+              (timestamp > prior.timestamp || (timestamp === prior.timestamp && sessionId < prior.sessionId)))) {
+            candidates.set(key, { file, sessionId, cwd: meta.get(sessionId)?.cwd, timestamp, writers, readOnly });
           }
         }
       } catch { /* Ignore unreadable, malformed or concurrently replaced indexes. */ }
@@ -736,6 +931,7 @@ abstract class FileAdapter implements ToolAdapter {
     });
     const uniformCache = new Map<string, ToolRule[]>();
     const isUniform = (top: string, rule: unknown) => {
+      if (this.options.expandCaches && (rule as ToolRule).riskTier === 'safe') return false;
       let matching = uniformCache.get(top);
       if (!matching) {
         matching = rulePatterns
@@ -768,13 +964,16 @@ abstract class FileAdapter implements ToolAdapter {
     const blocked = new Set<string>();
     const outcomes = new Set<ToolStatus>();
     const partial = () => outcomes.add('partial');
+    const externalMeta = new Map<string, ExternalSessionMeta>();
     for (const root of new Set(roots)) {
       try { await rejectSymlinkOrJunction(root); } catch (error) { outcomes.add(failureStatus(error)); continue; }
       // A state-only thread must not add a phantom session or bypass transcript filtering.
       const codexNames = new Map<string, string>();
       const extMeta = await loadExternalSessionMeta(this.toolId, root, codexNames, partial);
+      for (const [id, meta] of extMeta) externalMeta.set(id, meta);
       for (const [id,meta] of extMeta) if (privacy?.denies(meta.cwd)) blocked.add(id);
       const checkedTranscripts = new Set<string>();
+      const antigravityDates = new Map<string, { firstMessageAt?: string; lastMessageAt?: string }>();
       const subagentCache = new Map<string, boolean>();
       const locks = await readLocks(this.toolId, root);
       if (this.toolId === 'workbuddy') await collectArtifacts(root, extMeta, artifacts);
@@ -785,11 +984,17 @@ abstract class FileAdapter implements ToolAdapter {
         const transcriptId = this.toolId === 'workbuddy' && /^projects\/[^/]+\/[^/]+\.jsonl$/i.test(rel)
           ? path.basename(file,'.jsonl') : inferSession(rel,this.toolId);
         if (transcriptId && blocked.has(transcriptId)) continue;
+        let transcriptDates: { firstMessageAt?: string; lastMessageAt?: string } | undefined;
         if (this.toolId === 'workbuddy' && /^projects\/[^/]+\/[^/]+\.jsonl$/i.test(rel)) {
+          transcriptDates = await workbuddyTranscriptDates(file);
           const meta = extMeta.get(path.basename(file, '.jsonl'));
-          if (meta && mtime > 0) {
-            const updated = new Date(mtime).toISOString();
-            if (updated > meta.updatedAt) meta.updatedAt = updated;
+          if (meta) {
+            meta.firstMessageAt = earlierDate(meta.firstMessageAt, transcriptDates.firstMessageAt);
+            meta.lastMessageAt = laterDate(meta.lastMessageAt, transcriptDates.lastMessageAt);
+            if (mtime > 0) {
+              const updated = new Date(mtime).toISOString();
+              if (!meta.updatedAt || updated > meta.updatedAt) meta.updatedAt = updated;
+            }
           }
         }
         const sessionId = riskTier === 'safe' || riskTier === 'protected' ? undefined : inferSession(rel, this.toolId);
@@ -821,8 +1026,17 @@ abstract class FileAdapter implements ToolAdapter {
             isLocalAlias: false, projectIds: [], updatedAt: '', locked,
           };
           if (this.toolId === 'codex' && meta.type === 'session_meta' && /^(?:archived_)?sessions\//.test(rel)) {
-            const created = sessionDate(meta.timestamp);
-            if (created) session.createdAt = created;
+            const transcriptDate = sessionDate(meta.firstMessageAt ?? meta.timestamp);
+            if (transcriptDate) {
+              // The threads table's created_at_ms wins for createdAt; the transcript timestamp is the first message.
+              if (!ext?.createdAt) session.createdAt ??= transcriptDate;
+              session.firstMessageAt = earlierDate(session.firstMessageAt, transcriptDate);
+            }
+          }
+          if (this.toolId === 'antigravity') {
+            const dates = await antigravityTranscriptDates(root, rel, antigravityDates);
+            if (dates.firstMessageAt) session.firstMessageAt = earlierDate(session.firstMessageAt, dates.firstMessageAt);
+            if (dates.lastMessageAt) session.lastMessageAt = dates.lastMessageAt;
           }
           const explicitTitle = sanitizeTitle(meta.nativeTitle) || sanitizeTitle(meta.title) || sanitizeTitle(meta.sessionTitle);
           const resolvedTitle = indexedTitle || explicitTitle;
@@ -848,6 +1062,11 @@ abstract class FileAdapter implements ToolAdapter {
           }
           session.projectIds = [...new Set([...session.projectIds, ...projectIds])];
           session.locked ||= locked;
+          if (ext?.createdAt) session.createdAt ??= ext.createdAt;
+          if (ext?.firstMessageAt) session.firstMessageAt = earlierDate(session.firstMessageAt, ext.firstMessageAt);
+          if (ext?.lastMessageAt) session.lastMessageAt = laterDate(session.lastMessageAt, ext.lastMessageAt);
+          if (transcriptDates?.firstMessageAt) session.firstMessageAt = earlierDate(session.firstMessageAt, transcriptDates.firstMessageAt);
+          if (transcriptDates?.lastMessageAt) session.lastMessageAt = laterDate(session.lastMessageAt, transcriptDates.lastMessageAt);
           const updated = new Date(mtime).toISOString();
           if (updated > session.updatedAt) session.updatedAt = updated;
           sessions.set(sessionId, session);
@@ -868,14 +1087,18 @@ abstract class FileAdapter implements ToolAdapter {
         const existing = sessions.get(sessionId);
         if (existing) {
           if (!existing.createdAt && ext.createdAt) existing.createdAt = ext.createdAt;
-          if (this.toolId === 'workbuddy' && ext.updatedAt > existing.updatedAt) existing.updatedAt = ext.updatedAt;
+          if (ext.firstMessageAt) existing.firstMessageAt = earlierDate(existing.firstMessageAt, ext.firstMessageAt);
+          if (ext.lastMessageAt) existing.lastMessageAt = laterDate(existing.lastMessageAt, ext.lastMessageAt);
+          if (this.toolId === 'workbuddy' && ext.updatedAt && (!existing.updatedAt || ext.updatedAt > existing.updatedAt)) existing.updatedAt = ext.updatedAt;
           continue;
         }
-        const updatedAt = ext.updatedAt;
+        const updatedAt = ext.updatedAt ?? ext.lastMessageAt ?? ext.createdAt ?? '';
         sessions.set(sessionId, {
           toolId: this.toolId, sessionId, nativeTitle: ext.title ?? '', canonicalTitle: ext.title || sessionId,
           suggestedTopic: ext.suggestedTopic, updatedAt, isLocalAlias: false,
           ...(ext.createdAt ? {createdAt:ext.createdAt} : {}),
+          ...(ext.firstMessageAt ? {firstMessageAt:ext.firstMessageAt} : {}),
+          ...(ext.lastMessageAt ? {lastMessageAt:ext.lastMessageAt} : {}),
           projectIds: projectIdsFor(workspaceNames({ cwd: ext.cwd }, '')),
           locked: locks('sessions/', Date.parse(updatedAt), sessionId),
         });
@@ -897,6 +1120,12 @@ abstract class FileAdapter implements ToolAdapter {
         toolId: this.toolId, sessionId, nativeTitle: '', canonicalTitle: sessionId,
         isLocalAlias: false, projectIds: [], updatedAt, locked: false,
       };
+      const ext = externalMeta.get(sessionId);
+      if (ext) {
+        if (!session.createdAt && ext.createdAt) session.createdAt = ext.createdAt;
+        if (ext.firstMessageAt) session.firstMessageAt = earlierDate(session.firstMessageAt, ext.firstMessageAt);
+        if (ext.lastMessageAt) session.lastMessageAt = laterDate(session.lastMessageAt, ext.lastMessageAt);
+      }
       const projectIds = projectIdsFor(workspaceNames({ cwd }, ''));
       session.projectIds = [...new Set([...session.projectIds, ...projectIds])];
       if (updatedAt > session.updatedAt) session.updatedAt = updatedAt;
@@ -904,11 +1133,17 @@ abstract class FileAdapter implements ToolAdapter {
       this.artifactRoots.add(root);
       items.push(registry.register({
         toolId: this.toolId, path: file, displayPath, sizeBytes, modifiedAt, scanIdentity: artifact.identity, isWorkspaceFile: true,
+        additionalSessionIds: [...artifacts.get(pathKey(file))!.writers].filter(id => id !== sessionId && !blocked.has(id)).sort(),
+        readOnlyEvidence: artifacts.get(pathKey(file))!.readOnly,
         riskTier: 'history', category: 'artifacts', sessionId, locked: false, projectIds: session.projectIds,
         unarchivedWarning: needsArchive(file),
       }));
     }
     this.status = outcomes.size > 1 ? 'partial' : [...outcomes][0] ?? 'missing';
+    for (const session of sessions.values()) {
+      session.dateSource = session.firstMessageAt ? 'first-message'
+        : session.lastMessageAt ? 'last-message' : session.createdAt ? 'created-meta' : 'unknown';
+    }
     this.sessions = [...sessions.values()];
     for (const session of this.sessions) {
       if (!session.projectIds.length) session.projectIds = ['unclaimed'];
@@ -945,13 +1180,14 @@ const adapters = { antigravity: AntigravityAdapter, codex: CodexAdapter, workbud
 const ignoredWorkspaceDirs = /^(node_modules|dist|build|__pycache__|target|vendor)$/i;
 
 async function* workspaceFiles(root: string, excluded: string[], partial: () => void, dir = root): AsyncGenerator<Entry> {
+  if (archiveProtected(dir, true)) return;
   try { await rejectSymlinkOrJunction(dir); } catch { return; }
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => { partial(); return []; });
   if (entries.some(e => e.name === '.agentbay') && await lstat(path.join(dir, '.agentbay', 'manifest.json')).catch(() => undefined)) return;
   for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
     const file = assertPathWithinAllowedRoots(path.join(dir, entry.name), [root]);
-    if (excluded.some(target=>contains(target,file))) continue;
+    if (managedName(file) || excluded.some(target=>contains(target,file))) continue;
     if (entry.isDirectory()) {
       if (!ignoredWorkspaceDirs.test(entry.name)) {
         yield* workspaceFiles(root, excluded, partial, file);
@@ -1104,7 +1340,7 @@ export async function scanAllTools(options: ScanOptions & { rootOverrides?: Part
     }
   }
   for (const item of registry.listAll()) {
-    if (item.isWorkspaceFile && excluded.some(target => contains(target, item.path))) registry.remove(item.itemId);
+    if (item.isWorkspaceFile && (archiveProtected(item.path) || excluded.some(target => contains(target, item.path)))) registry.remove(item.itemId);
   }
   const items = registry.listAll();
   if (options.ledger) {

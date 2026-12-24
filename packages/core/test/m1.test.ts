@@ -45,6 +45,7 @@ async function fixture(t: TestContext) {
       ['sessions/**', 'history', 'session'],
       ['workspace/**', 'history', 'session'],
       ['credentials.json', 'protected', 'credentials'],
+      ['projects/**', 'history', 'project'],
     ].map(([pattern, riskTier, category]) => ({ pattern, riskTier, category, description: category }));
     await writeFile(path.join(rulesDir, toolId + '.json'), JSON.stringify({
       toolId, displayName: toolId, roots: ['~/' + toolId], lockPatterns: lockPatterns[toolId], rules,
@@ -308,4 +309,44 @@ test('unrelated tool locks leave grouped caches reclaimable and cleanup rechecks
   assert.deepEqual(trashed, caches.filter(item => item.toolId !== 'codex').map(item => item.path));
   assert.equal(result.trashedBytes, 10);
   assert.equal(result.skippedCount, 1);
+});
+
+test('real codex and workbuddy rules protect temp dirs and sensitive cache filenames', async () => {
+  const repoRulesDir = path.resolve(import.meta.dirname, '..', '..', '..', 'rules');
+  const configs = await loadToolRules(repoRulesDir, path.join(os.tmpdir(), 'agentbay-rules-home'));
+  const byTool = new Map(configs.map(c => [c.toolId, c.rules]));
+  const codexRules = byTool.get('codex');
+  const wbRules = byTool.get('workbuddy');
+  assert.ok(codexRules && wbRules);
+
+  for (const rel of [
+    'tmp/notes.txt',
+    'tmp/report.docx',
+    '.tmp/draft.md',
+    '..codex-global-state.json.bak.tmp-123',
+  ]) {
+    assert.notEqual(classifyRelativePath(rel, codexRules).riskTier, 'safe', 'codex ' + rel);
+  }
+  for (const rel of [
+    'tmp/notes.txt',
+    'knowledge-upload-tmp/spec.xlsx',
+    'usage-archive/2026-12.json',
+  ]) {
+    assert.notEqual(classifyRelativePath(rel, wbRules).riskTier, 'safe', 'workbuddy ' + rel);
+  }
+  for (const sensitive of [
+    'cache/report.docx',
+    'cache/budget.xlsx',
+    'cache/notes.md',
+    'cache/state.db',
+    'cache/writer.lock',
+    'cache/.env',
+    'cache/private.key',
+    'cache/tool.py',
+    'cache/run.ps1',
+  ]) {
+    assert.equal(classifyRelativePath(sensitive, codexRules).riskTier, 'protected', 'codex ' + sensitive);
+    assert.equal(classifyRelativePath(sensitive, wbRules).riskTier, 'protected', 'workbuddy ' + sensitive);
+  }
+  assert.equal(classifyRelativePath('cache/normal-blob.bin', codexRules).riskTier, 'safe');
 });

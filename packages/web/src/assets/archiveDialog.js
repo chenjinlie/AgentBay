@@ -4,6 +4,12 @@ function collectOutputs(project, materials) {
   const title = '归档项目资料';
   const groups = { doc: [], code: [], image: [], other: [], all: materials.items };
   const labels = { doc: '文档', code: '代码与配置', image: '图片与媒体', other: '其他文件', all: '所有类型' };
+  const tileFor = item => {
+    const type = fileTypeInfo(item);
+    if (type.kind === 'folder') return box('tile folder', icon('folder'));
+    const badgeInfo = fileTileBadge(type.ext);
+    return box('tile ' + badgeInfo.cls, span(badgeInfo.label, 'ft-label'));
+  };
   const archived = item => item.archived && !item.copyUnavailable && !item.staleArchive;
   const suggested = item => item.output?.kind === 'output' && item.projectIds.length === 1;
   for (const item of materials.items) {
@@ -26,6 +32,8 @@ function collectOutputs(project, materials) {
   const others = [...groups.code,...groups.image,...groups.other].filter(i=>available(i)&&!archived(i));
   const analysis = materialAnalysis(project, candidates, chosen, recommendations, aiStatus, show, decisions, others);
   const target = field('项目归档文件夹', project.draft ?? project.archiveTargetDir ?? '');
+  const selectionHint = el('small', 'orange');
+  selectionHint.hidden = true;
   const tabs = select(Object.entries(groups).map(([k, list]) => [k, labels[k] + ' · ' + list.length]),
     groups.doc.length ? 'doc' : 'all', '文件分类');
   const filter = select([['all','全部状态'], ['new','新增或更新'], ['archived','已归档'], ['selected','已勾选'],
@@ -107,12 +115,15 @@ function collectOutputs(project, materials) {
     show();
   });
   const list = box('details'), total = el('strong', 'grow');
-  const confirm = button('确认复制', () => run(async () => {
+  const confirm = button('预览归档', () => run(async () => {
     const value = target.value.trim();
     if (!value || !chosen.size) throw new Error('请选择文件并填写项目归档文件夹');
     analysis?.cancel();
     const hidden=[...chosen].filter(i=>!visible().includes(i)).length;
-    if(hidden) {tabs.value='all';filter.value='selected';show();throw Error('有 '+hidden+' 份勾选在筛选外，已列出全部勾选，请再次核对。');}
+    if(hidden) {
+      tabs.value='all';filter.value='selected';show();
+      throw Error('另有 '+hidden+' 份已选在当前分类或筛选外，已切换到「全部类型 · 已勾选」；请核对后再次点击「预览归档」。');
+    }
     if (value !== project.archiveTargetDir) await saveTarget(project, value);
     const selectedItems = [...chosen];
     await queueArchive({
@@ -126,6 +137,12 @@ function collectOutputs(project, materials) {
     const counts = ['doc','code','image','other'].map(k => [labels[k], groups[k].filter(i => chosen.has(i)).length]);
     total.textContent = '已选 ' + chosen.size + ' 份 · ' + bytes(size([...chosen])) + '  ' +
       counts.filter(([,n]) => n).map(([label,n]) => label + ' ' + n).join(' / ');
+    const hiddenNow = [...chosen].filter(i => !visible().includes(i)).length;
+    selectionHint.hidden = hiddenNow === 0;
+    selectionHint.textContent = hiddenNow
+      ? '另有 ' + hiddenNow + ' 份已选在当前分类或筛选外；点击「预览归档」时会先列出全部勾选供核对。'
+      : '';
+    confirm.textContent = '预览归档 (' + chosen.size + ')';
     confirm.disabled = !chosen.size || !target.value.trim();
   }
   function show() {
@@ -145,7 +162,7 @@ function collectOutputs(project, materials) {
         }, item.locked);
         const reason = [tools[item.toolId], archived(item) && '已归档', item.output?.reason, item.projectIds.length > 1 && '关联多个项目',
           item.staleArchive && '原件已更新', item.locked && '使用中', bytes(item.sizeBytes)].filter(Boolean).join(' · ');
-        list.append(el('label', 'line detail', toggle, box('grow', item.displayPath, el('small', '', reason),
+        list.append(el('label', 'line detail', toggle, tileFor(item), box('grow', item.displayPath, el('small', '', reason),
           recommendations.has(item.itemId) ? el('strong', '', recommendations.get(item.itemId)) : null)));
       }
       offset += 100;
@@ -162,7 +179,7 @@ function collectOutputs(project, materials) {
   filter.onchange = () => { if (['keep','review','skip'].includes(filter.value)) tabs.value='all'; show(); };
   target.oninput = update;
   show();
-  popup(title + ' · ' + project.name,
+  popup(el('span', '', title + ' · ', projectBadge(project.projectId, project.name)),
     el('strong','',title+'，共 '+materials.items.length+' 项，其中 '+materials.items.filter(i=>!visibleFiles.has(i.itemId)).length+' 项未在当前列表显示'),
     el('small', '', '「明确产出」预选来源明确的单项目文档。「全部项目资料」预选新增或更新的文档，代码和图片需手动勾选。'),
     ...(materials && !project.isScanDir ? [el('small', '', '还有未关联的文件？请先通过「添加本地项目目录」补充资料。')] : []),
@@ -170,8 +187,9 @@ function collectOutputs(project, materials) {
     box('line settings', modeSelect, tabs, filter, selectVisible, button('清空全部', () => { chosen.clear(); setCustomMode(); show(); })),
     modeInfo,
     ...(candidates.length || others.length ? [analysis.controls] : []), aiStatus, list,
-    el('small', '', '按文件类型分目录复制，保留原件。同名不同内容保留版本，不写入跳转说明。'), target,
-    box('line', total, confirm));
+    el('small', '', '先只读生成实际复制清单与候选路径；再次确认后才复制，保留原件。按文件类型分目录，同名不同内容保留版本。'),
+    el('small', '', '自定义记忆库或系统目录请先在根目录创建空文件 .agentbay-protect，再重新扫描。AgentBay 将跳过该目录及全部子目录，归档目标请另选。'),
+    target, selectionHint, box('line', total, confirm));
 }
 
 function archive(items) {
@@ -196,13 +214,29 @@ function archive(items) {
   archiveMode.onchange = () => { folder.hidden = archiveMode.value !== 'folder'; };
   archiveMode.onchange();
   const keepOnlyDocs = '仅归档文档（跳过代码/JSON与图片）';
+  const stagingPreviewWarning = '移走原件后，WorkBuddy、Codex、Antigravity 历史对话中的文件预览可能失效。搬家纸条仅记录新位置，无法修复旧链接。如需保留原预览，请使用默认复制归档。';
+  const archiveOptionsRow = archiveOptions();
+  const stubToggle = archiveOptionsRow.stubToggle;
+  let stubBeforeTrash = stubToggle.checked;
   const autoTrash = '校验后同盘暂存原件，7 天后移入系统回收站';
   const trashSource = check(autoTrash, false, updateConfirm);
+  trashSource.onchange = () => {
+    if (trashSource.checked) {
+      stubBeforeTrash = stubToggle.checked;
+      stubToggle.checked = true;
+      stub = true;
+    } else {
+      stubToggle.checked = stubBeforeTrash;
+      stub = stubBeforeTrash;
+    }
+    updateConfirm();
+  };
   const advanced = el('details', '',
     el('summary', '', '高级选项 · 暂存原件（有风险）'),
     el('label', '', trashSource, autoTrash),
-    el('strong', 'orange', '风险：校验成功后会把本次新复制的单文件原件移出原位置，同盘暂存 7 天后移入系统回收站；原位置将不再保留该文件。'),
+    el('strong', 'orange', '风险：校验成功后会把本次新复制的单文件原件移出原位置，同盘暂存 7 天后移入系统回收站；原位置将不再保留该文件。' + stagingPreviewWarning),
     el('small', '', '仅暂存本次新复制并校验的单个文件。跳过、失败、使用中的原件均保留。目录组只复制，不支持自动撤销。撤销时不自动删除搬家纸条。'));
+  const resultNote = el('small', '', '先只读核对实际路径；再次确认后才复制，保留原件。');
   const confirm = button('', () => run(async () => {
     const p = projects.get(picker.value);
     const subdir = archiveMode.value === 'folder' ? folder.value.trim() : '';
@@ -211,17 +245,20 @@ function archive(items) {
       throw new Error('请输入一个有效的子目录名，不要包含路径。');
     }
     if (trashSource.checked) {
-      if (!window.confirm('校验后将把本次新复制的单文件原件移出原位置，同盘暂存 7 天后移入系统回收站（最多 ' + count(batch) + ' 份）。确定继续？')) return;
+      if (!window.confirm('校验后将把本次新复制的单文件原件移出原位置，同盘暂存 7 天后移入系统回收站（最多 ' + count(batch) + ' 份）。' + stagingPreviewWarning + '确定继续？')) return;
       $('progress').textContent = '正在生成归档预览…';
     }
     if (path.value.trim() !== p.archiveTargetDir) await saveTarget(p, path.value.trim());
     const targetDir = subdir ? p.archiveTargetDir.replace(/[\\/]+$/, '') + '/' + subdir : p.archiveTargetDir;
     const selectedItems = [...batch];
     await queueArchive({ itemIds: selectedItems.map(i => i.itemId), projectId: p.projectId,
-      targetDir, classify:archiveMode.value==='classified', onConflict: conflict, writeRedirectStub: stub, trashSourceAfterVerify: trashSource.checked }, selectedItems);
+      targetDir, classify:archiveMode.value==='classified', onConflict: conflict, writeRedirectStub: stubToggle.checked, trashSourceAfterVerify: trashSource.checked }, selectedItems);
   }, '正在生成归档预览…'), 'primary');
   function updateConfirm() {
-    confirm.textContent = '确认归档 ' + count(batch) + ' 份' + (trashSource.checked ? '，校验后暂存原件' : '，保留原件');
+    confirm.textContent = '预览归档 (' + count(batch) + ')';
+    resultNote.textContent = trashSource.checked
+      ? '先只读核对实际路径；再次确认后才复制，校验后会把符合条件的单文件原件同盘暂存 7 天，其余原件保留。'
+      : '先只读核对实际路径；再次确认后才复制，保留原件。';
   }
   function updateBatch(onlyDocs) {
     batch = onlyDocs ? outputs : items;
@@ -241,6 +278,7 @@ function archive(items) {
   updateBatch(false);
   popup('归档到项目', el('strong', '', breakdown),
     ...(outputs.length && others ? [el('label', '', check(keepOnlyDocs, false, updateBatch), keepOnlyDocs)] : []),
+    el('small', '', '自定义记忆库或系统目录请先在根目录创建空文件 .agentbay-protect，再重新扫描。AgentBay 将跳过该目录及全部子目录，归档目标请另选。'),
     warning, picker, path, el('small', '', '此位置将保存为项目归档文件夹。'),
-    archiveMode, folder, archiveOptions(), advanced, confirm);
+    archiveMode, folder, archiveOptionsRow, advanced, resultNote, confirm);
 }

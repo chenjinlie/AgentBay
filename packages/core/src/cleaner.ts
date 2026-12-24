@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { sensitiveCacheName } from './rules.js';
+import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { ScanRegistry } from './adapters.js';
 import type { AgentBayLedger } from './ledger.js';
-import { assertPathWithinAllowedRoots, rejectSymlinkOrJunction } from './security.js';
+import { archiveProtected, managedName, assertPathWithinAllowedRoots, rejectSymlinkOrJunction } from './security.js';
 import type { DryRunPlan, LedgerEntry, ScanItem } from './types.js';
 
 interface Consent {
@@ -14,12 +15,15 @@ function decision(item: ScanItem, options: Consent): DryRunPlan['items'][number]
   const { itemId, riskTier, sizeBytes } = item;
   let action: 'trash_clean' | 'reject' | 'skip' = 'trash_clean';
   let reason = '移入系统回收站';
-  if (riskTier === 'protected') {
+  if (riskTier === 'protected' || archiveProtected(item.path, !!item.isDirectoryGroup)) {
     action = 'reject';
     reason = '受保护，禁止清理';
   } else if (item.locked) {
     action = 'skip';
     reason = '正在使用或锁状态不明';
+  } else if (item.category === 'unknown') {
+    action = 'reject';
+    reason = '用途未识别，默认保留';
   } else if ((riskTier === 'confirm' || /backup/i.test(item.category)) && options.allowConfirmItems !== true) {
     action = 'skip';
     reason = '需确认后才能清理';
@@ -52,6 +56,16 @@ export async function systemTrash(paths: string[]): Promise<void> {
   await trash(paths, { glob: false });
 }
 
+// A grouped cleanup moves the whole directory, including unseen descendants.
+async function hasManagedChild(dir: string): Promise<boolean> {
+  for (const child of await readdir(dir, { withFileTypes: true })) {
+    const file = path.join(dir, child.name);
+    if (child.isSymbolicLink() || sensitiveCacheName(child.name) || managedName(file) ||
+        (child.isDirectory() && await hasManagedChild(file))) return true;
+  }
+  return false;
+}
+
 async function checkedSize(item: ScanItem, registry: ScanRegistry, options: CleanOptions): Promise<number | undefined> {
   try {
     const target = assertPathWithinAllowedRoots(item.path, options.allowedRoots);
@@ -61,7 +75,7 @@ async function checkedSize(item: ScanItem, registry: ScanRegistry, options: Clea
     if (await options.isLockedFn?.(item)) throw new Error();
     const stat = await lstat(target);
     if (item.isDirectoryGroup) {
-      if (!stat.isDirectory() || !item.fileCount) throw new Error();
+      if (!stat.isDirectory() || !item.fileCount || await hasManagedChild(target)) throw new Error();
       return item.sizeBytes;
     }
     if (!stat.isFile() || stat.size !== item.sizeBytes) throw new Error();

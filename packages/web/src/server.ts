@@ -7,6 +7,7 @@ import { inspectVersions, reviewAge, versionStamp, type VersionProof } from './r
 import { archiveTranscript, savedTranscript } from './transcriptArchive.js';
 import { prepareReview, reviewIndex } from './projectReview.js';
 import { guardPreview, duplicateGroups, fingerprint } from './cleanupGuard.js';
+import { scattered } from './scattered.js';
 import { redact } from './conversationAI.js';
 import { compressConversation, deleteNative, readCopy, readQuestions } from './conversations.js';
 import { ArchiveQueue } from './archiveJobs.js';
@@ -23,17 +24,21 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   classifyProjectOutput, archiveItems, assertSafeArchiveTargetDir, portablePath, createDryRunPlan, displayItem, executeTrashClean, scanAllTools, searchWorkspace,
-  applyRenames, generateHandoffCard, previewTemplateRenames, systemTrash,
+  applyRenames, generateHandoffCard, previewTemplateRenames, antigravityPreviewBlockedReason, systemTrash,
   assertPathWithinAllowedRoots, rejectSymlinkOrJunction, isRedirectStub,
   contains, projectKey, type ScanItem, type SessionRecord, type ToolId, type ArchiveManifestEntry,
 } from '@agentbay/core';
 import { createHash, randomBytes } from 'node:crypto';
 import Fastify from 'fastify';
+import { ProjectMemory } from '@agentbay/core';
+import { registerProjectMemory } from './projectMemoryApi.js';
 import { readPrivacy, savePrivacy, privacyPaths, ScopedLedger, loadToolRules, type PrivacyScope } from '@agentbay/core';
 import { cookieToken, createSecurityHook, matchesToken } from './securityMiddleware.js';
 import { measureVolumes, volumeDelta, type VolumeDelta, type VolumeSnapshot } from './diskUsage.js';
 
 interface ServerOptions {
+  memoryProject?: string;
+  isolatedMemory?: boolean;
   relocationCopyFile?: typeof copyFile;
   token?: string;
   port?: number;
@@ -196,7 +201,8 @@ export function createServer(options: ServerOptions = {}) {
     if (!matchesToken(cookieToken(req.headers.cookie), token)) {
       return reply.code(401).send('<!doctype html><meta charset="utf-8"><p>请使用终端中的登录链接访问。</p>');
     }
-    return reply.send(await asset('index.html'));
+    const html = await asset('index.html');
+    return reply.send(options.isolatedMemory ? html.replace('<html ', '<html data-memory-preview ') : html);
   });
 
   app.get('/favicon.ico', async (_req, reply) => reply.code(204).send());
@@ -240,6 +246,10 @@ export function createServer(options: ServerOptions = {}) {
   const diskRecords: DiskRecord[] = [];
   app.addHook('preHandler',async (req,reply)=>{
     const route=req.routeOptions.url ?? '';
+    if (options.isolatedMemory && route.startsWith('/api/') &&
+        !['/api/project-memory','/api/project-memory/save','/api/project-memory/withdraw','/api/project-memory/preferences','/api/project-memory/experiences'].includes(route)) {
+      return reply.code(403).send({error:'隔离预览仅允许项目共享记忆操作'});
+    }
     if (!route.startsWith('/api/') || route==='/api/health' || route==='/api/privacy') return;
     if (updating || !currentScope()) return reply.code(409).send({error:'扫描范围已改变或配置损坏，已暂停访问，请检查配置并重启服务'});
     const scope=getScope();
@@ -255,6 +265,9 @@ export function createServer(options: ServerOptions = {}) {
   });
   app.addHook('onResponse',async req=>{reading.delete(req);});
   app.addHook('onRequestAbort',async req=>{reading.delete(req);});
+  const project = options.memoryProject;
+  const memory = project ? new ProjectMemory(project, options.isolatedMemory, (p:string) => getScope().overlaps(p)) : undefined;
+  registerProjectMemory(app, memory, project, () => !!project && getScope().overlaps(project));
   app.get('/assets/privacy.js',async (_,reply)=>reply.type('text/javascript; charset=utf-8').send(await asset('privacy.js')));
   app.get('/api/privacy',async (_,reply)=>{
     if (!currentScope()) return reply.code(409).send({error:'扫描范围已改变或配置损坏，请检查 .agentbay/privacy.json 并重启服务'});
@@ -405,10 +418,10 @@ export function createServer(options: ServerOptions = {}) {
       .filter(title => typeof title === 'string' && title.trim()).map(title => redact(title)) }));
   }
 
-  function scan() {
+  function scan(expandCaches = false) {
     pending = undefined;
     return scanAllTools({
-      privacy:getScope(),
+      privacy:getScope(), expandCaches,
       homeDir: options.homeDir, rulesDir: options.rulesDir, rootOverrides: options.rootOverrides,
       allowedArchiveRoots: options.allowedArchiveRoots, ledger: getLedger(),
     }).then(result => {
@@ -523,11 +536,11 @@ export function createServer(options: ServerOptions = {}) {
   let activeScan: Promise<ReturnType<typeof scanView>> | undefined;
   let activeArchive: Promise<boolean> | undefined;
 
-  async function refreshView() {
+  async function refreshView(expandCaches = false) {
     busy = true;
     snapshot = undefined;
     try {
-      snapshot = await scan();
+      snapshot = await scan(expandCaches);
       return scanView();
     } finally {
       busy = false;
@@ -535,14 +548,14 @@ export function createServer(options: ServerOptions = {}) {
     }
   }
 
-  app.post<{ Querystring: { reuse?: string } }>('/api/scan', async (req, reply) => {
+  app.post<{ Querystring: { reuse?: string; caches?: string } }>('/api/scan', async (req, reply) => {
     if (req.body != null && !validBody(req.body, [])) return reply.code(400).send({ error: '无需扫描参数' });
     // A refresh or second tab must not invalidate IDs during a copy or repeat its cleanup.
     const refreshed = activeArchive ? await activeArchive : false;
     if (activeScan) return activeScan;
     if (busy) return reply.code(409).send({ error: '操作进行中' });
     if ((refreshed || req.query.reuse === '1') && snapshot) return scanView();
-    activeScan = refreshView();
+    activeScan = refreshView(req.query.caches === 'files');
     return activeScan;
   });
 
@@ -770,7 +783,7 @@ export function createServer(options: ServerOptions = {}) {
       return reply.code(400).send({ error: '项目参数无效' });
     }
     const archiveTargetDir = safeTarget(body.archiveTargetDir, false, project.projectId);
-    if (!archiveTargetDir) return reply.code(400).send({ error: '请选择允许范围内、工具目录外的普通目录' });
+    if (!archiveTargetDir) return reply.code(400).send({ error: '请选择文件夹（不要选文件），且须位于允许范围内、工具目录之外' });
     if (archiveTargetDir !== project.archiveTargetDir && snapshot.items.some(item =>
       contains(archiveTargetDir, item.path) && !ledger!.hasArchive(item.toolId, item.path))) {
       return reply.code(400).send({ error: '目标文件夹包含已扫描的原始资料，请另选一个专用子目录' });
@@ -1016,13 +1029,53 @@ export function createServer(options: ServerOptions = {}) {
     }
   });
 
-  app.get<{ Querystring: { projectId?: string } }>('/api/archives', async (req, reply) => {
+  const publicArchive = (entry: ArchiveManifestEntry) => ({
+    projectId: entry.projectId,
+    archivedPath: portablePath(entry.archivedPath),
+    archivedAt: entry.archivedAt,
+    toolId: entry.toolId,
+    sha256: entry.sha256,
+  });
+  app.get<{ Querystring: { projectId?: string; toolId?: string; sessionId?: string } }>('/api/archives', async (req, reply) => {
     ledger ??= getLedger();
-    const { projectId } = req.query;
+    const { projectId, toolId, sessionId } = req.query;
+    if (toolId !== undefined || sessionId !== undefined) {
+      const validToolIds: ReadonlyArray<ToolId> = ['antigravity', 'codex', 'workbuddy', 'workspace'];
+      if (projectId !== undefined || typeof toolId !== 'string' || typeof sessionId !== 'string' ||
+          !toolId.trim() || !sessionId.trim() || !validToolIds.includes(toolId as ToolId))
+        return reply.code(400).send({ error: '对话归档查询参数无效' });
+      return { archives: ledger.listSessionArchives(toolId as ToolId, sessionId).map(publicArchive) };
+    }
     if (projectId === undefined) return { projectIds: ledger.listAuthorizedProjects() };
     if (typeof projectId !== 'string' || !projectId.trim()) return reply.code(400).send({ error: '项目无效' });
-    return { archives: ledger.listProjectArchives(projectId).map(({ archivedPath, archivedAt, toolId, sha256 }) =>
-      ({ archivedPath: portablePath(archivedPath), archivedAt, toolId, sha256 })) };
+    return { archives: ledger.listProjectArchives(projectId).map(publicArchive) };
+  });
+
+  app.post('/api/archives/open', async (req, reply) => {
+    const body = req.body;
+    if (!validBody(body, ['projectId', 'archivedPath', 'sha256']) ||
+        typeof body.projectId !== 'string' || !body.projectId.trim() ||
+        typeof body.archivedPath !== 'string' || !body.archivedPath ||
+        typeof body.sha256 !== 'string' || !body.sha256)
+      return reply.code(400).send({ error: '归档打开参数无效' });
+    const projectId = body.projectId;
+    const archivedPath = body.archivedPath;
+    const sha256 = body.sha256;
+    ledger ??= getLedger();
+    let entry: ArchiveManifestEntry | undefined;
+    try {
+      entry = ledger.listProjectArchives(projectId).find(candidate =>
+        candidate.sha256 === sha256 &&
+        (candidate.archivedPath === archivedPath || portablePath(candidate.archivedPath) === archivedPath));
+    } catch {
+      entry = undefined;
+    }
+    if (!entry) return reply.code(404).send({ error: '未找到匹配的归档副本，请重新核对归档记录' });
+    if (!await verifiedArchive(entry)) return reply.code(409).send({ error: '归档副本已删除、被修改、离线或校验不通过' });
+    if (!currentScope()) return reply.code(409).send({ error: '扫描范围已改变，请核对后重试' });
+    try { await (options.openFileFn ?? openFile)(entry.archivedPath, false); }
+    catch { return reply.code(409).send({ error: '系统未能打开归档副本' }); }
+    return { ok: true };
   });
 
   app.get('/api/ledger', async () => {
@@ -1296,9 +1349,30 @@ export function createServer(options: ServerOptions = {}) {
     }
     const selected = body.sessionIds && new Set(body.sessionIds.map(id => index.get(id)));
     const sessions = snapshot.sessions.filter(s => !selected || selected.has(s));
-    return previewTemplateRenames(sessions, {
+    const options = {
       ...renameBridges(), template: body.template, overrides: body.overrides,
-    });
+    };
+    const rows = previewTemplateRenames(sessions, options);
+    if (!rows.some(row => row.toolId === 'antigravity')) return rows;
+    const blockedReason = await antigravityPreviewBlockedReason(options);
+    return blockedReason
+      ? rows.map(row => row.toolId === 'antigravity' ? { ...row, blockedReason } : row)
+      : rows;
+  });
+
+  app.post('/api/rename/history', async (_req, reply) => {
+    if (!snapshot || !ledger || busy) return reply.code(409).send({error:'请先完成扫描'});
+    const index = indexSessions(snapshot.sessions);
+    return ledger.renameHistory().map(batch => ({
+      ...batch, items: batch.items.flatMap(item => {
+        const session = index.get(sessionKey(item));
+        if (!session) return [];
+        const canUndo = item.confirmed && session.canonicalTitle === item.after &&
+          item.before !== item.after && !!item.before.trim() && item.before !== item.sessionId &&
+          item.native === previewTemplateRenames([session],renameBridges())[0].willNativeRename;
+        return [{...item,canUndo}];
+      }),
+    })).filter(batch => batch.items.length);
   });
 
   app.post('/api/rename/apply', async (req, reply) => {
@@ -1309,9 +1383,10 @@ export function createServer(options: ServerOptions = {}) {
     }
     const index = indexSessions(snapshot.sessions);
     const requests = [];
+    const conflicts = new Set<string>();
     const seen = new Set<string>();
     for (const item of body.items) {
-      if (!validBody(item, ['toolId', 'sessionId', 'newTitle','willNativeRename']) || typeof item.sessionId !== 'string' ||
+      if (!validBody(item, ['toolId', 'sessionId', 'newTitle','willNativeRename','expectedTitle']) || typeof item.sessionId !== 'string' ||
           (item.toolId !== undefined && typeof item.toolId !== 'string') ||
           typeof item.newTitle !== 'string' || !item.newTitle.trim() || item.newTitle.length>512 || /[\x00-\x1f]/.test(item.newTitle)) {
         return reply.code(400).send({ error: '改名条目无效或重复' });
@@ -1321,15 +1396,32 @@ export function createServer(options: ServerOptions = {}) {
           (item.toolId !== undefined && session.toolId !== item.toolId)) {
         return reply.code(400).send({ error: '请选择唯一的已扫描会话' });
       }
+      if (item.expectedTitle !== undefined && item.expectedTitle !== session.canonicalTitle)
+        conflicts.add(sessionKey(session));
       const { sessionId, toolId, nativeTitle } = session;
       if (item.willNativeRename!==undefined && item.willNativeRename!==previewTemplateRenames([session],renameBridges())[0].willNativeRename)
-        return reply.code(409).send({error:'改名方式已变化，请重新预览'});
+        conflicts.add(sessionKey(session));
       seen.add(sessionKey(session));
       requests.push({ sessionId, toolId, nativeTitle, previousTitle: session.canonicalTitle, newTitle: item.newTitle.trim() });
     }
     busy = true;
     try {
-      const result = await applyRenames(requests, ledger, renameBridges());
+      // Check the actual source again, including edits made outside this browser.
+      {
+        const fresh = indexSessions((await scan()).sessions);
+        for (const req of requests) {
+          const live = fresh.get(sessionKey(req));
+          if (!live || live.canonicalTitle !== req.previousTitle || live.nativeTitle !== req.nativeTitle)
+            conflicts.add(sessionKey(req));
+        }
+      }
+      const ready = requests.filter(row => !conflicts.has(sessionKey(row)));
+      if (!ready.length) return reply.code(409).send({error:'标题或改名方式已变化，请重新扫描并预览'});
+      const result = await applyRenames(ready, ledger, renameBridges());
+      for (const row of requests) if (conflicts.has(sessionKey(row))) {
+        result.failed++;
+        result.results.push({toolId:row.toolId, sessionId:row.sessionId, newTitle:row.newTitle, isLocalAlias:false, error:'Conflict'});
+      }
       for (const row of result.results) {
         const session = index.get(sessionKey(row));
         if (!session || row.error !== undefined) continue;
@@ -1341,6 +1433,8 @@ export function createServer(options: ServerOptions = {}) {
       return { ...result, results: result.results.map(row =>
         row.error === undefined ? row : { ...row, unverified:row.error.endsWith(' update pending'), error:
           row.error === 'Antigravity service required' ? '请打开 Antigravity 后重试' :
+          row.error === 'Conflict' ? '标题或改名方式已变化，已跳过，请重新扫描' :
+          row.error === 'Ledger update pending' ? '原工具已写入，记录保存失败，请重新扫描核对' :
           row.error.endsWith(' update pending') ? '原工具尚未确认标题，请稍后重新扫描' :
           row.error === 'Codex thread not found' ? 'Codex 中找不到该会话' :
           row.error === 'Antigravity conversation missing' ? 'Antigravity 中找不到该会话' : '改名失败' }) };
@@ -1450,6 +1544,19 @@ export function createServer(options: ServerOptions = {}) {
       catch { return reply.code(409).send({error:'保留文件不可用，请重新检测'}); }
       return plan;
     } finally { busy = false; }
+  });
+
+  app.post('/api/scattered', async (req, reply) => {
+    const body = req.body;
+    if (!validBody(body,['location','consent']) || body.consent !== true || typeof body.location !== 'string')
+      return reply.code(400).send({error:'请授权本次只读检查'});
+    try {
+      const result = await scattered(home, body.location, getScope());
+      if (!currentScope()) throw Error();
+      return result;
+    } catch {
+      return reply.code(403).send({error:'此目录不存在、已受保护或无法安全访问'});
+    }
   });
 
   app.post('/api/clean', async (req, reply) => {

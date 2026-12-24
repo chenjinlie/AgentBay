@@ -13,3 +13,5 @@ export * from './outputs.js';
 export * from './archiveUndo.js';
 export { openIndex } from './nativeIndex.js';
 export * from './privacy.js';
+export { probe as syntheticHandoff, probeError } from './phase2Probe.js';
+export { ProjectMemory, type MemoryRow } from './projectMemory.js';

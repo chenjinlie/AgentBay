@@ -5,7 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  AgentBayLedger, applyRenames, archiveItems, generateHandoffCard, previewTemplateRenames,
+  AgentBayLedger, antigravityPreviewBlockedReason, applyRenames, archiveItems, generateHandoffCard, previewTemplateRenames,
   scanAllTools, searchWorkspace, type SessionRecord,
 } from '../dist/index.js';
 
@@ -13,6 +13,7 @@ const session: SessionRecord = {
   toolId: 'codex', sessionId: 'demo', nativeTitle: '修复搜索', canonicalTitle: '修复搜索',
   updatedAt: '2026-03-07T12:00:00', isLocalAlias: false, locked: false, projectIds: ['docs'],
 };
+const datedSession: SessionRecord = { ...session, createdAt: '2026-03-07T12:00:00' };
 
 test('handoff includes canonical topic, project, decisions, todos and portable destinations', () => {
   const { card, markdown } = generateHandoffCard({
@@ -30,18 +31,46 @@ test('handoff includes canonical topic, project, decisions, todos and portable d
 });
 
 test('templates infer a type, strip boilerplate and allow partial or full overrides', () => {
-  assert.equal(previewTemplateRenames([session])[0].proposedTitle, '0307|修复|搜索');
-  assert.equal(previewTemplateRenames([session], {
+  assert.equal(previewTemplateRenames([datedSession])[0].proposedTitle, '0307|修复|搜索');
+  assert.equal(previewTemplateRenames([datedSession], {
     template: '{topic}-{type}', overrides: { demo: { type: '研究', topic: '性能' } },
   })[0].proposedTitle, '性能-研究');
-  assert.equal(previewTemplateRenames([session], {
+  assert.equal(previewTemplateRenames([datedSession], {
     overrides: { demo: { customTitle: '自定义' } },
   })[0].proposedTitle, '自定义');
 });
 
+test('MMDD prefers message timestamps over created metadata, ignores updatedAt and stays on local calendar dates', () => {
+  const base: SessionRecord = { ...session, sessionId: 'date', canonicalTitle: '日期', nativeTitle: '日期' };
+  const first = '2026-01-02T03:04:05+00:00';
+  const last = '2026-04-05T06:07:08+00:00';
+  const created = '2026-07-08T09:10:11+00:00';
+  const today = new Date().toISOString();
+  const localMMDD = (value: string) => {
+    const date = new Date(value);
+    return [date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('');
+  };
+  const rows = previewTemplateRenames([
+    { ...base, updatedAt: today, createdAt: created, lastMessageAt: last, firstMessageAt: first },
+    { ...base, updatedAt: today, createdAt: created, lastMessageAt: last },
+    { ...base, updatedAt: today, createdAt: created },
+    { ...base, updatedAt: today },
+  ]);
+  assert.deepEqual(rows.map(r => r.dateSource), ['first-message', 'last-message', 'created-meta', 'unknown']);
+  assert.deepEqual(rows.slice(0, 3).map(r => r.proposedTitle.slice(0, 4)),
+    [localMMDD(first), localMMDD(last), localMMDD(created)]);
+  assert.deepEqual(rows.map(r => r.needsConfirmation), [false, false, false, true]);
+  assert.ok(rows[3].proposedTitle.startsWith('|'));
+  assert.ok(!rows[3].proposedTitle.startsWith(today.slice(5, 7) + today.slice(8, 10)));
+
+  const instant = '2026-03-07T23:30:00Z';
+  const [converted] = previewTemplateRenames([{ ...base, sessionId: 'local', firstMessageAt: instant }]);
+  assert.equal(converted.proposedTitle.slice(0, 4), localMMDD(instant));
+});
+
 test('preview ignores UUID placeholders and prefers canonical, native and then offline topics', () => {
   const id = '00000000-0000-0000-0000-000000000001';
-  const row = { ...session, sessionId: id, canonicalTitle: id, nativeTitle: id, suggestedTopic: '修复连接' };
+  const row = { ...datedSession, sessionId: id, canonicalTitle: id, nativeTitle: id, suggestedTopic: '修复连接' };
   const titles = previewTemplateRenames([
     { ...row, canonicalTitle: '部署工具', nativeTitle: '分析速度' },
     { ...row, nativeTitle: '分析速度' }, row, { ...row, suggestedTopic: '' },
@@ -52,7 +81,7 @@ test('preview ignores UUID placeholders and prefers canonical, native and then o
 
 test('preview reports real topic and formatted state without inventing placeholder topics', () => {
   const id = '00000000-0000-0000-0000-000000000001';
-  const empty = { ...session, sessionId: id, canonicalTitle: id, nativeTitle: id, suggestedTopic: '' };
+  const empty = { ...datedSession, sessionId: id, canonicalTitle: id, nativeTitle: id, suggestedTopic: '' };
   const blank = previewTemplateRenames([empty])[0];
   assert.equal(blank.proposedTitle, '');
   assert.equal(blank.hasRealTopic, false);
@@ -104,14 +133,13 @@ test('WorkBuddy sync updates title, custom_title and timestamp, and rejects miss
   try {
     db.exec("CREATE TABLE sessions(id TEXT, title TEXT, custom_title TEXT, updated_at INTEGER); INSERT INTO sessions VALUES('demo', '旧标题', '', 0)");
     assert.equal(previewTemplateRenames([request], options)[0].willNativeRename, true);
-    const start = Date.now();
     const result = await applyRenames([request, { ...request, sessionId: 'missing' }], ledger, options);
     assert.deepEqual([result.nativeRenamed, result.failed, result.localAliased], [1, 1, 0]);
     assert.equal(ledger.listSessionAliases().length, 1);
     const row = db.prepare('SELECT title, custom_title, updated_at FROM sessions').get()!;
     assert.equal(row.title, request.newTitle);
     assert.equal(row.custom_title, request.newTitle);
-    assert.ok(Number(row.updated_at) >= start);
+    assert.equal(Number(row.updated_at), 0);
     const calls: string[] = [];
     await applyRenames([request], ledger, {
       ...options, workbuddyRenameFn: async id => { calls.push(id); },
@@ -136,7 +164,7 @@ test('Codex sync appends one timestamped JSON line per rename without truncating
   assert.deepEqual(lines.map(line => {
     const record = JSON.parse(line);
     assert.equal(record.id, session.sessionId);
-    assert.equal(record.updated_at, new Date(record.updated_at).toISOString());
+    assert.equal('updated_at' in record, false);
     return record.thread_name;
   }), titles);
 });
@@ -363,4 +391,54 @@ test('modern Antigravity requires a running native service instead of reporting 
   assert.equal(result.failed, 1);
   assert.equal(result.results[0].error, 'Antigravity service required');
   assert.deepEqual(await readdir(path.join(root, 'annotations')), []);
+});
+
+test('Antigravity preview precheck is read-only and reports modern raw_summary only when no bridge is available', async t => {
+  const env = { ...process.env };
+  const { root, ledger } = await nativeFixture(t);
+  t.after(() => {
+    for (const key of ['ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN']) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+  });
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const request = { ...session, toolId: 'antigravity' as const, newTitle: '新标题' };
+  const options = { toolRoots: { antigravity: root } };
+  const dbPath = path.join(root, 'conversation_summaries.db');
+  let db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE conversation_summaries(conversation_id, title)');
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run('demo', '旧标题');
+  } finally { db.close(); }
+  assert.equal(await antigravityPreviewBlockedReason(options), undefined);
+  assert.equal(previewTemplateRenames([request], options)[0].willNativeRename, true);
+
+  db = new DatabaseSync(dbPath);
+  try { db.exec('ALTER TABLE conversation_summaries ADD COLUMN raw_summary TEXT'); }
+  finally { db.close(); }
+  const before = await readFile(dbPath);
+  assert.equal(await antigravityPreviewBlockedReason(options), '请打开反重力等待连接后重试');
+  assert.deepEqual(await readFile(dbPath), before);
+  assert.deepEqual((await readdir(root)).filter(name => name.includes('conversation_summaries')),
+    ['conversation_summaries.db']);
+  assert.deepEqual(await readdir(path.join(root, 'annotations')).catch(() => []), []);
+  assert.equal(await antigravityPreviewBlockedReason({
+    ...options, antigravityRenameFn: async () => {},
+  }), undefined);
+  process.env.ANTIGRAVITY_LS_ADDRESS = 'localhost:12345';
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'fixture';
+  assert.equal(await antigravityPreviewBlockedReason(options), undefined);
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+
+  // The advisory preview precheck never relaxes the existing write validation.
+  const result = await applyRenames([request], ledger, options);
+  assert.equal(result.failed, 1);
+  assert.equal(result.results[0].error, 'Antigravity service required');
+  db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ?').get('demo')?.title, '旧标题');
+  } finally { db.close(); }
 });

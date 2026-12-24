@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --experimental-strip-types --test test/tools.test.ts",
+    "test": "npm run build && node --experimental-strip-types --test test/projectMemory.test.ts test/tools.test.ts test/handoff.test.ts",
     "prebuild": "tsc -p ../core/tsconfig.json",
     "pretypecheck": "tsc -p ../core/tsconfig.json",
     "start": "npm run build --silent && node dist/index.js"

@@ -86,3 +86,34 @@ test('AC09: ENOSPC before publication preserves the previous copy and never recy
   assert.equal(readFileSync(source,'utf8'),'new');
   assert.deepEqual(recycled,[]);
 });
+
+test('memory protection follows ancestors, excludes grouped sources and rechecks stale cleanup plans', async t => {
+  const { archiveProtected, filesUnder, createDryRunPlan, executeTrashClean, stageOriginal, stagePath, digest } = await import('../dist/index.js');
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), 'agentbay-guard-'));
+  const source = path.join(root, 'work'), notes = path.join(source, 'custom'), nested = path.join(notes, 'nested');
+  const file = path.join(nested, 'note.md'), sibling = path.join(source, 'public.md'), targetDir = path.join(root, 'archive');
+  const registry = new ScanRegistry(), ledger = new AgentBayLedger(':memory:');
+  t.after(async () => { ledger.close(); await rm(root, { recursive: true, force: true }); });
+  await mkdir(nested, {recursive:true});
+  await writeFile(file,'x');
+  await writeFile(sibling,'x');
+  const item = registry.register({toolId:'workspace', path:file, category:'project_docs',riskTier:'history',locked:false,sizeBytes:1});
+  const plan = createDryRunPlan(registry,[item.itemId]);
+  assert.equal(plan.items[0].action, 'trash_clean');
+  await writeFile(path.join(notes,'.agentbay-protect'),'');
+  for (const name of ['projects/记忆/a.md','projects/Memory/b.md','.memory-runtime/state.json','MEMORY.md']) {
+    assert.equal(archiveProtected(path.join(root, name)), true);
+  }
+  assert.equal(archiveProtected(file),true);
+  const visible = [];
+  for await (const f of filesUnder(source,[source],true)) visible.push(f);
+  assert.deepEqual(visible,[sibling]);
+  const result = await archiveItems({projectId:'p',targetDir,itemIds:[item.itemId],writeRedirectStub:true},registry,ledger,
+    {allowedRoots:[nested],allowedArchiveRoots:[root]});
+  assert.equal(result.failedCount,1);
+  assert.equal(result.archivedCount,0);
+  const cleaned = await executeTrashClean(plan,registry,ledger,{allowedRoots:[nested],trashFn:async()=>{throw Error('unexpected trash');}});
+  assert.equal(cleaned.skippedCount,1);
+  await assert.rejects(stageOriginal({source:file,target:sibling,stage:stagePath(file,'job'),sha256:await digest(file)}),/Protected/);
+  assert.equal(readFileSync(file,'utf8'),'x');
+});
